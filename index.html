@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fafaf9">
+  <title>Video to 3D</title>
+  <meta name="description" content="Turn a video into a 3D scene: drop a clip, look around the place it was filmed in, follow the route the camera took, edit and download it.">
+  <link rel="icon" type="image/svg+xml" href="logo.svg">
+  <link rel="stylesheet" href="styles.css?v=3">
+  <!-- three.js is vendored in vendor/three and loaded only when a scene is shown -->
+  <script type="importmap">{ "imports": { "three": "./vendor/three/three.module.min.js" } }</script>
+  <script>
+    // theme before first paint
+    try { var t = localStorage.getItem('video-to-3d-theme'); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
+</head>
+<body>
+<a class="skip" href="#drop">Skip to the upload box</a>
+
+<header class="top">
+  <div class="wrap top-row">
+    <a class="brand" href="./" aria-label="Video to 3D, home">
+      <img src="logo.svg" alt="" width="28" height="28">
+      <span>video-to-3d</span>
+    </a>
+    <div class="top-actions">
+      <span class="conn" id="conn" title="Server status"><i class="dot"></i><span id="conn-text">checking</span></span>
+      <button class="icon-btn" id="btn-theme" type="button" aria-label="Switch colour theme" title="Light / dark">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9c0-.5 0-.9-.1-1.4A7 7 0 0 1 12 3z" fill="currentColor"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-settings" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+        <span class="icon-btn-label">Settings</span>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="intro">
+    <h1>A video in, a 3D scene out.</h1>
+    <p>Drop a clip and look around the place it was filmed in. Your videos go to your own server and nowhere else.</p>
+  </div>
+
+  <div class="notice" id="offline" hidden>
+    <span id="offline-text"></span>
+    <button class="link-btn" type="button" data-open-settings>Open Settings</button>
+    <button class="link-btn" type="button" id="btn-retry">Retry</button>
+  </div>
+
+  <div class="play" id="play">
+    <div class="play-main">
+      <label class="drop" id="drop">
+        <input id="file-input" type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi,.wmv,image/png,image/jpeg,image/webp,image/bmp,.png,.jpg,.jpeg,.webp,.bmp,.glb,.ply" multiple>
+        <svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+        <strong>Drop a video here</strong>
+        <span>or click to choose. Each video becomes one 3D scene, and reconstruction starts right away. Several pictures of one place, dropped together, work as well.</span>
+      </label>
+
+      <div class="row actions">
+        <button class="btn btn-small" id="btn-stop" type="button" hidden>Stop</button>
+        <span class="status" id="status" role="status" aria-live="polite"></span>
+      </div>
+
+      <ol class="queue" id="queue" aria-label="Videos and their scenes"></ol>
+
+      <ul class="tips">
+        <li>Film one place while moving through it or around it. A short clip is plenty.</li>
+        <li>A scene can be changed after it arrives: press <strong>Edit</strong> under the viewer. A <code>.glb</code> or <code>.ply</code> dropped here opens too.</li>
+      </ul>
+    </div>
+
+    <div class="play-out" id="play-out" aria-label="3D viewer">
+      <div class="stage" id="stage">
+        <div class="stage-msg" id="stage-empty">
+          <svg viewBox="0 0 24 24" width="44" height="44" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17c3-7 6 2 9-4s5-7 9-6"/><circle cx="3" cy="17" r="1.4"/><circle cx="21" cy="7" r="1.4"/><path d="M6 6h.01M10 4h.01M15 5h.01M8 9h.01M17 12h.01M19 16h.01M13 18h.01M9 20h.01M16 20h.01" stroke-width="1.8"/></svg>
+          <p>Your 3D scene appears here.</p>
+        </div>
+        <div class="stage-busy" id="stage-busy" hidden>
+          <!-- chase.js fills this: the masked green monster and the five who want its mask -->
+          <div class="chase" id="chase" aria-hidden="true"></div>
+          <div class="busy-card">
+            <p class="busy-line"><b id="busy-time">0:00</b><span id="busy-text">Reconstructing…</span></p>
+            <div class="bar" id="busy-bar"><i></i></div>
+            <p class="muted" id="busy-hint"></p>
+          </div>
+        </div>
+        <div class="stage-tag" id="stage-tag" hidden>following the camera · drag to stop</div>
+        <div class="stage-tools">
+          <button class="stage-btn" type="button" id="btn-expand" aria-pressed="false" aria-label="Expand the viewer" title="Expand">
+            <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4"/></svg>
+          </button>
+          <button class="stage-btn" type="button" id="btn-full" aria-pressed="false" aria-label="Full screen" title="Full screen">
+            <svg class="ico-enter" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+            <svg class="ico-exit" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="out" hidden>
+        <div class="viewbar">
+          <button class="tog" type="button" id="tog-rotate" aria-pressed="true">Rotate</button>
+          <button class="tog" type="button" id="tog-route" aria-pressed="true" title="The way the camera went: a line from the first frame (red) to the last (violet), with each frame's camera on it">Motion route</button>
+          <button class="tog" type="button" id="tog-fly" aria-pressed="false" title="Fly along the motion route, seeing what the camera saw">Play route</button>
+          <button class="tog" type="button" id="tog-clay" aria-pressed="false" title="The points without the video's colours, darker with distance">Shape only</button>
+          <button class="tog" type="button" id="btn-reset-view">Reset view</button>
+          <button class="tog" type="button" id="tog-edit" aria-pressed="false" aria-controls="editor">Edit</button>
+          <label class="ed-opt view-opt" title="How large the points are drawn">points <input type="range" id="view-size" min="-10" max="10" value="0" aria-label="Point size"></label>
+          <span class="spacer"></span>
+          <a class="btn btn-small btn-primary" id="download" download="scene.glb">Download</a>
+        </div>
+        <div class="editor" id="editor" aria-label="Scene editor" hidden>
+          <div class="ed-row">
+            <span class="ed-label">Select</span>
+            <div class="ed-tools">
+              <button class="tog" type="button" data-tool="orbit" aria-pressed="true" title="Drag turns the scene">Turn</button>
+              <button class="tog" type="button" data-tool="brush" aria-pressed="false" title="Paint over the part to select">Brush</button>
+              <button class="tog" type="button" data-tool="box" aria-pressed="false" title="Drag a rectangle around the part to select">Box</button>
+              <button class="tog" type="button" data-tool="wand" aria-pressed="false" title="Click a colour: selects the connected area of that colour">Wand</button>
+              <label class="ed-opt" id="ed-brush-opt" hidden>size <input type="range" id="ed-brush" min="4" max="90" value="24"></label>
+              <label class="ed-opt" id="ed-box-opt" hidden><input type="checkbox" id="ed-visible" checked> front side only</label>
+              <label class="ed-opt" id="ed-wand-opt" hidden>tolerance <input type="range" id="ed-tolerance" min="2" max="100" value="20"></label>
+              <span class="ed-break"></span>
+              <button class="tog" type="button" id="ed-all">All</button>
+              <button class="tog" type="button" id="ed-invert">Invert</button>
+              <button class="tog" type="button" id="ed-grow" title="Widen the selection to the points next to it">Grow</button>
+              <button class="tog" type="button" id="ed-none">Clear</button>
+            </div>
+          </div>
+          <div class="ed-row">
+            <span class="ed-label">Region</span>
+            <div class="ed-tools">
+              <button class="tog" type="button" id="ed-crop" title="Keep the selected part, remove the rest">Crop to selection</button>
+              <button class="tog" type="button" id="ed-delete" title="Remove the selected part">Delete selection</button>
+              <span class="ed-break"></span>
+              <input type="color" id="ed-color" value="#e2573d" aria-label="Colour">
+              <button class="tog" type="button" id="ed-paint">Apply colour</button>
+              <span class="ed-break"></span>
+              <button class="tog" type="button" id="ed-lighten" title="Make the colours lighter">Lighten</button>
+              <button class="tog" type="button" id="ed-darken" title="Make the colours darker">Darken</button>
+            </div>
+          </div>
+          <div class="ed-row">
+            <span class="ed-label">Clean up</span>
+            <div class="ed-tools">
+              <button class="tog" type="button" id="ed-stray" title="Remove the points that float alone, away from any surface">Remove stray points</button>
+              <label class="ed-opt">
+                <select id="ed-stray-n" aria-label="Which groups of points count as stray">
+                  <option value="0.0003">the smallest</option>
+                  <option value="0.002" selected>small ones</option>
+                  <option value="0.01">larger ones</option>
+                </select>
+              </label>
+              <span class="ed-break"></span>
+              <button class="tog" type="button" id="ed-thin" title="Keep every other point: half the file, the same scene. Press again for less">Thin out</button>
+            </div>
+          </div>
+          <p class="ed-hint" id="ed-hint">Region and Clean up work on the selection, or on the whole scene when nothing is selected.</p>
+          <p class="status" id="ed-status" role="status" aria-live="polite"></p>
+          <div class="ed-foot">
+            <button class="tog" type="button" id="ed-undo" disabled>Undo</button>
+            <button class="tog" type="button" id="ed-redo" disabled>Redo</button>
+            <button class="tog" type="button" id="ed-reset" disabled title="Back to the scene as it was reconstructed">Reset</button>
+            <span class="spacer"></span>
+            <button class="btn btn-small btn-primary" type="button" id="ed-save">Save as new .glb</button>
+          </div>
+        </div>
+        <dl class="meta" id="meta"></dl>
+      </div>
+    </div>
+  </div>
+</main>
+
+<!-- ───────────── settings ───────────── -->
+<dialog id="dlg-settings" aria-labelledby="settings-title">
+  <form id="settings-form" method="dialog" novalidate>
+    <div class="dlg-head">
+      <h2 id="settings-title">Settings</h2>
+      <button class="icon-btn" type="button" data-close aria-label="Close">✕</button>
+    </div>
+    <p class="muted">Saved in this browser only.</p>
+
+    <label class="field-label" for="set-endpoint">API endpoint</label>
+    <input id="set-endpoint" name="endpoint" type="url" inputmode="url" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:8888/v1/images/edits">
+    <p class="suggest">Local server: <button class="chip" type="button" id="btn-local" title="Use this address">http://127.0.0.1:8888/v1/images/edits</button></p>
+
+    <div class="grid2">
+      <div>
+        <label class="field-label" for="set-key">API key <span class="muted">(optional)</span></label>
+        <input id="set-key" name="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…">
+      </div>
+      <div>
+        <label class="field-label" for="set-model">Model <span class="muted">(optional)</span></label>
+        <input id="set-model" name="model" type="text" autocomplete="off" spellcheck="false" placeholder="model-name">
+      </div>
+    </div>
+
+    <div class="test-row">
+      <button class="btn btn-small" type="button" id="btn-test">Test connection</button>
+      <span class="status" id="test-result" role="status" aria-live="polite"></span>
+    </div>
+
+    <details class="more">
+      <summary>Reconstruction options</summary>
+      <p class="muted">Empty means the server's own default. More frames see more of the place and take longer.</p>
+      <div class="grid2">
+        <div>
+          <label class="field-label" for="set-fps">Frames per second</label>
+          <input id="set-fps" name="fps" type="number" min="0.01" max="60" step="any" placeholder="default">
+        </div>
+        <div>
+          <label class="field-label" for="set-frames">Most frames</label>
+          <input id="set-frames" name="maxFrames" type="number" min="1" max="256" step="1" placeholder="default">
+        </div>
+        <div>
+          <label class="field-label" for="set-pipeline">Resolution</label>
+          <select id="set-pipeline" name="pipeline">
+            <option value="">default</option>
+            <option value="224">224 — fastest</option>
+            <option value="384">384</option>
+            <option value="512">512</option>
+            <option value="768">768 — finest</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="set-format">Scene format</label>
+          <select id="set-format" name="format"><option value="glb">glb — points and cameras</option><option value="ply">ply — points</option></select>
+        </div>
+        <div>
+          <label class="field-label" for="set-confidence">Drop least confident, %</label>
+          <input id="set-confidence" name="confidence" type="number" min="0" max="100" step="1" placeholder="default">
+        </div>
+        <div>
+          <label class="field-label" for="set-points">Most points</label>
+          <input id="set-points" name="maxPoints" type="number" min="-1" step="1" placeholder="default">
+        </div>
+      </div>
+      <label class="check"><input type="checkbox" id="set-cameras" name="cameras" checked> Cameras in the .glb: the motion route</label>
+    </details>
+
+    <div class="dlg-foot">
+      <button class="link-btn" type="button" id="btn-reset">Clear</button>
+      <span class="spacer"></span>
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn btn-primary" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="chase.js?v=2"></script>
+<script src="script.js?v=3"></script>
+</body>
+</html>
