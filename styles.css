@@ -156,7 +156,9 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 0;
 .chase-hud i { flex: none; padding: 1px 8px 2px; border-radius: 999px; font: 600 11.5px var(--mono); font-style: normal; color: #fff; background: #16a34a; transition: opacity .2s; }
 .chase-hud i.off { opacity: .3; }
 .chase-snd { flex: none; display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border-radius: 7px; border: 1px solid var(--line-strong); background: color-mix(in srgb, var(--surface) 86%, transparent); color: var(--ink); cursor: pointer; pointer-events: auto; }
-.chase-snd:hover { border-color: var(--ink); }
+.chase-auto { flex: none; height: 26px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--line-strong); background: color-mix(in srgb, var(--surface) 86%, transparent); color: var(--muted); font: 600 12px var(--sans); cursor: pointer; pointer-events: auto; }
+.chase-auto[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.chase-auto:hover, .chase-snd:hover { border-color: var(--ink); }
 .chase-snd[aria-pressed="false"] { color: var(--muted); }
 .chase-snd[aria-pressed="true"] .snd-off, .chase-snd[aria-pressed="false"] .snd-on { display: none; }
 .busy-card { position: absolute; left: 0; right: 0; bottom: 12px; display: grid; justify-items: center; gap: 5px; padding: 0 16px; text-align: center; }
@@ -175,6 +177,10 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 0;
 .mon-shadow { position: absolute; left: 12%; right: 12%; bottom: -4%; height: 14%; border-radius: 50%; background: rgba(0, 0, 0, .2); }
 .mon-body { position: absolute; inset: 0; transform-origin: 50% 96%; will-change: transform; }
 .mon-body svg { display: block; width: 100%; height: 100%; overflow: visible; }
+/* the mask is drawn on every face and shown on one */
+.mon-mask, .mon.masked .mon-face { display: none; }
+.mon.masked .mon-mask { display: inline; transform-box: fill-box; transform-origin: 50% 50%; animation: mon-mask .32s cubic-bezier(.3, 1.6, .5, 1); }
+@keyframes mon-mask { from { transform: scale(.2) rotate(-25deg); } to { transform: none; } }
 .mon-hand { transform-box: fill-box; transform-origin: 50% 50%; animation: mon-wave .34s ease-in-out infinite alternate; }
 .mon-hand.b { animation-delay: -.17s; }
 @keyframes mon-wave { from { transform: translateY(2px); } to { transform: translateY(-5px); } }
@@ -259,5 +265,5 @@ dialog::backdrop { background: rgba(10, 10, 12, .5); backdrop-filter: blur(2px);
 @media (prefers-reduced-motion: reduce) {
   /* the spinner and the bar stay: they are the sign that work is going on. The chase slows itself down in chase.js */
   * { transition-duration: .01ms !important; }
-  .mon-hand, .mon-stars { animation: none; }
+  .mon-hand, .mon-stars, .mon.masked .mon-mask { animation: none; }
 }

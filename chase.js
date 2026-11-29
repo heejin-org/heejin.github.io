@@ -1,9 +1,12 @@
-// video-to-3d — the working animation, which is a little game. A green monster in a mask is in
-// a maze, a new one each time, and five others, each a different colour, are after its mask.
-// Get it to the exit without being caught: arrow keys (or WASD, or a swipe) to run, space (or
-// a tap on the mask) to hop, which leaves those nearby seeing stars. Until someone plays, and
-// when they stop, the monster finds its own way, and quietly: the tune and the sounds are for
-// the one who plays (M, or the button by the score, turns them off). Chase.start(el) / Chase.stop().
+// video-to-3d — the working animation, which is a little game of tag in a maze, a new maze each
+// time. A green monster wears a mask and five others, each a different colour, want it. Whoever
+// catches the one in the mask takes the mask and is chased in turn, the green one too: then it
+// has to catch the mask back. The round ends when the mask leaves by the exit: on the green
+// monster's face that is an escape, on another's the mask is lost. Arrow keys (or WASD, or a
+// swipe) run the green monster; space (or a tap on it) is a hop while it wears the mask, which
+// leaves those nearby seeing stars. The Auto button hands the green monster to the page, and so
+// it begins, and quietly: the tune and the sounds are for the one who plays (M, or the button by
+// the score, turns them off). Chase.start(el) / Chase.stop().
 'use strict';
 
 window.Chase = (() => {
@@ -27,9 +30,9 @@ window.Chase = (() => {
     ooh: eyes + `<ellipse cx="41.5" cy="38.5" rx="2.6" ry="3.2" fill="#7a1f2b"/>`,
   };
 
-  // the one in the mask first, then the five who want it
+  // the one who starts in the mask (and is the player's) first, then the five who want it
   const CAST = [
-    ['#22c55e', 'mask'],
+    ['#22c55e', 'grin'],
     ['#8ee9f6', 'shout'],
     ['#b8f21a', 'smile'],
     ['#f7e8ad', 'ooh'],
@@ -44,7 +47,7 @@ window.Chase = (() => {
     `<path d="M25 9l-3-9M32 7l1-10M39 9l4-8"/>` +
     `<path fill="${fill}" d="M14 66C7 50 9 22 21 12c8-7 20-7 27 1c10 13 9 37 2 53z"/>` +
     `<path d="M32 8c-2 20 1 40 0 58M11 42c13 3 31 3 43-1" stroke-width="1.3" opacity=".7"/>` +
-    FACES[face] +
+    `<g class="mon-face">${FACES[face]}</g><g class="mon-mask">${FACES.mask}</g>` + // the mask goes from face to face
     `<circle class="mon-hand" cx="7" cy="38" r="6.5" fill="${HAND}"/><circle class="mon-hand b" cx="57" cy="38" r="6.5" fill="${HAND}"/>` +
     `</g></svg>`;
 
@@ -61,10 +64,11 @@ window.Chase = (() => {
 
   const PACE = 4; // the runner's speed, cells a second
   const AIR = 0.55; // seconds a hop lasts
-  const HOP_EVERY = 3.5; // seconds between hops
-  const IDLE = 8; // seconds without a key before the monster runs by itself again
+  const HOP_EVERY = 3.5; // seconds between the player's hops
+  const HOP_BOT = 6; // and between those of a monster that runs by itself
+  const IDLE = 12; // seconds without a key before the green monster runs by itself again
 
-  let host = null, canvas = null, ctx = null, hud = null, hudText = null, hudHop = null, hudSound = null;
+  let host = null, canvas = null, ctx = null, hud = null, hudText = null, hudHop = null, hudAuto = null, hudSound = null;
   let mons = [];
   let raf = 0, last = 0, clock = 0, talk = 0;
   let W = 0, H = 0, size = 0, cell = 0, ox = 0, oy = 0, dpr = 1;
@@ -73,8 +77,9 @@ window.Chase = (() => {
   // the maze: for each cell, a bit per direction that is open
   let cols = 0, rows = 0, open = null, crumbs = null, toExit = null;
   let startCell = 0, exitCell = 0;
-  let mode = 'play', modeT = 0; // play | caught | won
-  let escapes = 0, caught = 0, level = 0;
+  let mode = 'play', modeT = 0; // play | won (the mask is out of the door, whoever wore it)
+  let holder = 0; // who wears the mask
+  let escapes = 0, lost = 0, level = 0;
   let auto = true, idle = 0, played = false, hudKey = '';
   let swipe = null;
 
@@ -174,7 +179,8 @@ window.Chase = (() => {
       crumb: (t) => tone(master, 'triangle', (crumb ^= 1) ? 990 : 1320, 1500, t, 0.06, 0.07),
       caught: (t) => [466, 392, 330, 233].forEach((f, i) => tone(master, 'sawtooth', f, f * 0.94, t + i * 0.15, 0.2, 0.07)),
       won: (t) => [72, 76, 79, 84, 79, 84, 88].forEach((n, i) => tone(master, 'square', hz(n), hz(n), t + i * 0.085, i === 6 ? 0.45 : 0.12, 0.08)),
-      back: (t) => tone(master, 'triangle', 392, 784, t, 0.18, 0.12),
+      back: (t) => [67, 72, 79].forEach((n, i) => tone(master, 'triangle', hz(n), hz(n), t + i * 0.07, 0.14, 0.14)),
+      swap: (t) => tone(master, 'triangle', 660, 880, t, 0.08, 0.05),
     };
 
     return {
@@ -199,10 +205,6 @@ window.Chase = (() => {
       },
       fx(name) {
         if (on && !document.hidden) FX[name](ac.currentTime);
-      },
-      // a hush while the mask is lost, the full tune again after
-      hush(low) {
-        if (on) music.gain.setTargetAtTime(low ? 0.12 : 0.55, ac.currentTime, 0.08);
       },
       faster(level) {
         pace = Math.min(1.24, 1 + level * 0.03);
@@ -299,15 +301,32 @@ window.Chase = (() => {
   }
 
   function place(m, c) {
-    Object.assign(m, { cx: c % cols, cy: Math.floor(c / cols), d: -1, t: 0, last: -1, want: -1, air: 0, lift: 0, spin: 0, stun: 0, jig: 0 });
+    Object.assign(m, { cx: c % cols, cy: Math.floor(c / cols), d: -1, t: 0, last: -1, want: -1, air: 0, lift: 0, spin: 0, stun: 0, jig: 0, shield: 0, hopIn: 0 });
     m.el.classList.remove('dizzy');
   }
 
+  // a new maze: the mask is on the green face again
   function placeAll() {
-    mons.forEach((m, i) => place(m, i ? m.home : startCell));
+    holder = 0;
+    mons.forEach((m, i) => {
+      place(m, i ? m.home : startCell);
+      m.el.classList.toggle('masked', !i);
+    });
     mons[0].shield = 1.6;
-    mons[0].hopIn = 0;
     crumbs[startCell] = 0;
+  }
+
+  // The mask changes faces: the one who lost it sees stars for a moment, the one who has it gets a head start.
+  function take(by) {
+    const from = mons[holder];
+    holder = mons.indexOf(by);
+    from.el.classList.remove('masked');
+    by.el.classList.add('masked');
+    Object.assign(from, { stun: 1.1, air: 0, lift: 0, spin: 0 });
+    from.el.classList.add('dizzy');
+    Object.assign(by, { shield: 1.2, hopIn: 2.5, last: -1 });
+    say(by, pick(['got it!', 'my mask!', 'mine now!', 'tag!']), 1.2);
+    Sound.fx(by === mons[0] ? 'back' : from === mons[0] ? 'caught' : 'swap');
   }
 
   // ── the page
@@ -319,14 +338,19 @@ window.Chase = (() => {
     hud = document.createElement('div');
     hud.className = 'chase-hud';
     hud.innerHTML =
-      '<span></span><i>hop</i><button type="button" class="chase-snd">' +
+      '<span></span><i>hop</i><button type="button" class="chase-auto" title="Auto: the green monster plays by itself">Auto</button><button type="button" class="chase-snd">' +
       '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
       '<path d="M4 9.5v5h3.5L12 18V6L7.5 9.5z" fill="currentColor"/><path class="snd-on" d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/><path class="snd-off" d="M16 9.5l5 5M21 9.5l-5 5"/></svg></button>';
     hudText = hud.children[0];
     hudHop = hud.children[1];
-    hudSound = hud.children[2];
+    hudAuto = hud.children[2];
+    hudSound = hud.children[3];
+    hudAuto.addEventListener('click', () => (auto ? took() : setAuto()));
     hudSound.addEventListener('click', () => sound(Sound.muted));
-    for (const type of ['pointerdown', 'pointerup']) hudSound.addEventListener(type, (e) => e.stopPropagation()); // not a tap on the maze
+    for (const button of [hudAuto, hudSound]) {
+      for (const type of ['pointerdown', 'pointerup']) button.addEventListener(type, (e) => e.stopPropagation()); // not a tap on the maze
+      button.addEventListener('click', (e) => e.detail && button.blur()); // after a mouse click, space is a hop again
+    }
     sound(!Sound.muted);
     host.append(canvas, hud);
     mons = CAST.map(([fill, face], i) => {
@@ -338,8 +362,8 @@ window.Chase = (() => {
         el: m, shadow: m.children[0], body: m.children[1], sayEl: m.children[3],
         cx: 0, cy: 0, d: -1, t: 0, last: -1, want: -1, face: 1, phase: rand(0, 6), sayT: 0,
         air: 0, lift: 0, spin: 0, stun: 0, jig: 0, shield: 0, hopIn: 0, home: 0,
-        // a chaser: how fast it is, how far it notices the mask from, how often it then goes for it
-        pace: 0.5 + 0.05 * i + rand(-0.02, 0.02), sight: 4 + i, keen: rand(0.55, 0.9),
+        // without the mask: how fast it is, how far it notices the mask from, how often it then goes for it
+        pace: i ? 0.5 + 0.05 * i + rand(-0.02, 0.02) : 0.72, sight: i ? 4 + i : 8, keen: i ? rand(0.55, 0.9) : 0.9,
       };
     });
 
@@ -392,11 +416,19 @@ window.Chase = (() => {
     }
   }
 
+  // the player takes the green monster…
   function took() {
     auto = false;
     idle = 0;
     played = true;
     Sound.play();
+  }
+
+  // …and gives it back to the page
+  function setAuto() {
+    auto = true;
+    mons[0].want = -1;
+    Sound.rest();
   }
 
   function steer(d) {
@@ -414,18 +446,22 @@ window.Chase = (() => {
     }
   }
 
-  // Up and over: no one can catch it in the air, and those close by see stars.
+  // Up and over, for the one in the mask: no one can catch it in the air, and those close by see stars.
   function hop(mine) {
-    const r = mons[0];
-    if (mine) took();
-    if (mode !== 'play' || r.air > 0 || r.hopIn > 0) return;
+    if (mine) {
+      took();
+      if (holder !== 0) return; // no mask, no hop
+    }
+    const r = mons[holder];
+    if (mode !== 'play' || r.air > 0 || r.hopIn > 0 || r.stun > 0) return;
     r.air = AIR;
-    r.hopIn = HOP_EVERY;
+    r.hopIn = mine ? HOP_EVERY : HOP_BOT;
     say(r, pick(['boing!', 'hop!', 'whee!']), 0.9);
     Sound.fx('hop');
     const [px, py] = spot(r);
     let said = false;
-    for (const c of mons.slice(1)) {
+    for (const c of mons) {
+      if (c === r) continue;
       const [x, y] = spot(c);
       if (Math.hypot(x - px, y - py) > 1.7) continue;
       c.stun = rand(1.7, 2.3);
@@ -511,20 +547,17 @@ window.Chase = (() => {
     if (calm.matches && auto) dt *= 0.45; // a stroll, until someone takes the keys
     clock += dt;
 
-    const r = mons[0];
-    const chasers = mons.slice(1);
-
-    if (!auto && (idle += dt) > IDLE) {
-      auto = true;
-      r.want = -1;
-      Sound.rest();
-    }
+    const me = mons[0];
+    if (!auto && (idle += dt) > IDLE) setAuto();
 
     if (mode === 'play') {
-      const awake = chasers.filter((c) => c.stun <= 0);
-      const danger = distances(awake.flatMap((c) => (c.d < 0 ? [at(c)] : [at(c), at(c) + DX[c.d] + DY[c.d] * cols])));
-      r.hopIn -= dt;
-      r.shield -= dt;
+      const r = mons[holder];
+      const others = mons.filter((m) => m !== r);
+      for (const m of mons) {
+        m.hopIn -= dt;
+        m.shield -= dt;
+        if (m.stun > 0 && (m.stun -= dt) <= 0) m.el.classList.remove('dizzy');
+      }
       if (r.air > 0) {
         r.air -= dt;
         const t = clamp(1 - r.air / AIR, 0, 1);
@@ -532,61 +565,71 @@ window.Chase = (() => {
         r.spin = 360 * t * r.face;
         if (r.air <= 0) Object.assign(r, { lift: 0, spin: 0, shield: Math.max(r.shield, 0.25) });
       }
+      const awake = others.filter((c) => c.stun <= 0);
+      const danger = distances(awake.flatMap((c) => (c.d < 0 ? [at(c)] : [at(c), at(c) + DX[c.d] + DY[c.d] * cols])));
+      const toMask = distances([at(r)]);
+      const quick = Math.min(1.25, 1 + level * 0.04);
 
-      // ── the one in the mask
-      const choose = auto
-        ? () => {
-            // by itself: towards the exit, but not into anyone's arms
-            let best = -1, bestScore = -Infinity;
-            for (let d = 0; d < 4; d++) {
-              if (!can(r, d)) continue;
-              const n = at(r) + DX[d] + DY[d] * cols;
-              const near = danger[n] < 0 ? 9 : danger[n];
-              const fear = near <= 1 ? 50 : near === 2 ? 6 : near === 3 ? 2 : 0;
-              const score = -fear - toExit[n] - (d === (r.last + 2) % 4 ? 0.6 : 0) + rand(0, 0.5);
-              if (score > bestScore) (bestScore = score), (best = d);
-            }
-            return best;
-          }
-        : () => (can(r, r.want) ? r.want : can(r, r.last) ? r.last : -1);
-      walk(r, PACE * dt, choose, () => {
-        if (crumbs[at(r)] && at(r) !== exitCell) Sound.fx('crumb');
+      // the player's keys: the way wanted if it is open, else straight on
+      const byHand = () => (can(me, me.want) ? me.want : can(me, me.last) ? me.last : -1);
+      // in the mask and by itself: towards the exit, but not into anyone's arms
+      const flee = () => {
+        let best = -1, bestScore = -Infinity;
+        for (let d = 0; d < 4; d++) {
+          if (!can(r, d)) continue;
+          const n = at(r) + DX[d] + DY[d] * cols;
+          const near = danger[n] < 0 ? 9 : danger[n];
+          const fear = near <= 1 ? 50 : near === 2 ? 6 : near === 3 ? 2 : 0;
+          const score = -fear - toExit[n] - (d === (r.last + 2) % 4 ? 0.6 : 0) + rand(0, 0.5);
+          if (score > bestScore) (bestScore = score), (best = d);
+        }
+        return best;
+      };
+      // without it and by itself
+      const hunt = (c) => {
+        const ways = [0, 1, 2, 3].filter((d) => can(c, d));
+        if (toMask[at(c)] <= c.sight && r.shield <= 0 && Math.random() < c.keen) {
+          // it has seen the mask: the shortest way there
+          return ways.reduce((a, b) => (toMask[at(c) + DX[b] + DY[b] * cols] < toMask[at(c) + DX[a] + DY[a] * cols] ? b : a));
+        }
+        // a wanderer turns back only at a dead end, and would rather not walk into a friend
+        const onward = ways.filter((d) => d !== (c.last + 2) % 4);
+        const alone = onward.filter((d) => !others.some((o) => o !== c && at(o) === at(c) + DX[d] + DY[d] * cols));
+        return pick(alone.length ? alone : onward.length ? onward : ways);
+      };
+      // the mask at the door: the round is over, well or badly for the green one
+      const arrive = () => {
+        if (r === me && crumbs[at(r)] && at(r) !== exitCell) Sound.fx('crumb');
         crumbs[at(r)] = 0;
         if (at(r) !== exitCell) return false;
         mode = 'won';
         modeT = 1.5;
-        if (!auto) escapes++; // the score is the player's, not the monster's own
-        level++;
-        Sound.fx('won');
-        Sound.faster(level);
         r.jig = 1.5;
-        say(r, pick(['made it!', 'yay!', 'ta-da!', 'bye bye!']), 1.4);
-        say(pick(chasers), pick(['aww!', 'no fair!', 'come back!']), 1.4);
-        return true;
-      });
-
-      // ── the five who want it
-      const toMask = distances([at(r)]);
-      const quick = Math.min(1.25, 1 + level * 0.04);
-      for (const c of chasers) {
-        if (c.stun > 0) {
-          if ((c.stun -= dt) <= 0) c.el.classList.remove('dizzy');
-          continue;
+        if (r === me) {
+          if (!auto) escapes++; // the score is the player's, not the monster's own
+          level++;
+          Sound.fx('won');
+          Sound.faster(level);
+          say(r, pick(['made it!', 'yay!', 'ta-da!', 'bye bye!']), 1.4);
+          say(pick(others), pick(['aww!', 'no fair!', 'come back!']), 1.4);
+        } else {
+          if (!auto) lost++;
+          Sound.fx('caught');
+          say(r, pick(['bye bye!', 'so long!', 'ta-ta!']), 1.4);
+          say(me, pick(['my mask!', 'come back!', 'no fair!']), 1.4);
         }
-        walk(c, PACE * c.pace * quick * dt, () => {
-          const ways = [0, 1, 2, 3].filter((d) => can(c, d));
-          if (toMask[at(c)] <= c.sight && r.shield <= 0 && Math.random() < c.keen) {
-            // it has seen the mask: the shortest way there
-            return ways.reduce((a, b) => (toMask[at(c) + DX[b] + DY[b] * cols] < toMask[at(c) + DX[a] + DY[a] * cols] ? b : a));
-          }
-          // a wanderer turns back only at a dead end, and would rather not walk into a friend
-          const onward = ways.filter((d) => d !== (c.last + 2) % 4);
-          const alone = onward.filter((d) => !chasers.some((o) => o !== c && at(o) === at(c) + DX[d] + DY[d] * cols));
-          return pick(alone.length ? alone : onward.length ? onward : ways);
-        });
+        return true;
+      };
+
+      for (const m of mons) {
+        if (m.stun > 0 || mode !== 'play') continue;
+        const mine = m === me && !auto;
+        // in the mask the green one is the quickest of all; without it, a player is nearly as quick, to win it back
+        if (m === r) walk(m, (m === me ? 1 : 0.8) * PACE * dt, mine ? byHand : flee, arrive);
+        else walk(m, (m !== me ? m.pace * quick : auto ? m.pace : 0.95) * PACE * dt, mine ? byHand : () => hunt(m));
       }
 
-      // ── caught?
+      // ── caught? Then the mask is the catcher's
       if (mode === 'play') {
         const [px, py] = spot(r);
         let by = null;
@@ -594,38 +637,19 @@ window.Chase = (() => {
           const [x, y] = spot(c);
           if (c.stun <= 0 && Math.hypot(x - px, y - py) < 0.58) by = c;
         }
-        if (by && auto && r.hopIn <= 0 && r.air <= 0) hop(false);
-        else if (by && r.air <= 0 && r.shield <= 0) {
-          mode = 'caught';
-          modeT = 1.5;
-          if (!auto) caught++;
-          Sound.fx('caught');
-          Sound.hush(true);
-          r.stun = 1.5;
-          r.el.classList.add('dizzy');
-          by.jig = 1.5;
-          say(by, pick(['got it!', 'my mask!', 'mine now!', 'tag!']), 1.4);
-        }
+        if (by && (r !== me || auto) && r.hopIn <= 0 && r.air <= 0) hop(false);
+        else if (by && r.air <= 0 && r.shield <= 0) take(by);
       }
 
       // ── a word now and then
       talk -= dt;
       if (talk <= 0) {
         talk = rand(1.2, 2.6);
-        const free = awake.filter((c) => c.sayT <= 0);
+        const free = awake.filter((c) => c.sayT <= 0 && (c !== me || auto));
         if (Math.random() < 0.25 && r.air <= 0 && r.sayT <= 0) say(r, pick(TEASE));
         else if (free.length) say(pick(free), pick(WANT));
       }
-    } else if ((modeT -= dt) <= 0) {
-      if (mode === 'won') newMaze();
-      else {
-        placeAll(); // everyone back to where they began, the mask on the right face again
-        mode = 'play';
-        Sound.fx('back');
-        Sound.hush(false);
-        say(r, pick(['again!', 'my mask!', 'hey!']), 1);
-      }
-    }
+    } else if ((modeT -= dt) <= 0) newMaze();
 
     paint(dt);
     draw(dt);
@@ -730,7 +754,7 @@ window.Chase = (() => {
       const x = ox + (px + 0.5) * cell, y = oy + (py + 0.5) * cell + s * RATIO * 0.5; // its feet
       const dance = m.jig > 0;
       if (dance) m.jig -= dt;
-      const go = m.stun > 0 || m.air > 0 || mode === 'caught' ? 0 : dance ? 1 : m.d >= 0 && mode === 'play' ? 1 : 0;
+      const go = m.stun > 0 || m.air > 0 ? 0 : dance ? 1 : m.d >= 0 && mode === 'play' ? 1 : 0;
       m.phase += dt * (5 + 7 * go);
       const up = still ? 0.45 : Math.abs(Math.sin(m.phase));
       const bounce = (still ? 0 : up * s * 0.16 * go) + m.lift;
@@ -741,7 +765,7 @@ window.Chase = (() => {
       const tilt = (m.d >= 0 && go ? DX[m.d] * 7 : 0) + m.spin + (m.stun > 0 ? Math.sin(clock * 16) * 9 : 0);
       m.el.style.transform = `translate3d(${(x - s / 2).toFixed(1)}px,${(y - s * RATIO).toFixed(1)}px,0)`;
       m.el.style.zIndex = String(Math.round(y) + (m.air > 0 ? 5000 : 0));
-      m.el.style.opacity = m === mons[0] && m.shield > 0 && mode === 'play' && Math.sin(clock * 22) > 0 ? '0.45' : '';
+      m.el.style.opacity = m === mons[holder] && m.shield > 0 && mode === 'play' && Math.sin(clock * 22) > 0 ? '0.45' : '';
       m.body.style.transform = `translateY(${(-bounce).toFixed(1)}px) rotate(${tilt.toFixed(1)}deg) scale(${(m.face * sx).toFixed(3)},${sy.toFixed(3)})`;
       const shade = 1 - Math.min(0.6, bounce / (s * 2.2));
       m.shadow.style.transform = `scale(${shade.toFixed(2)})`;
@@ -750,15 +774,18 @@ window.Chase = (() => {
       if (m.sayT > 0 && (m.sayT -= dt) <= 0) m.sayEl.classList.remove('on');
     }
 
+    const mine = holder === 0;
     const ready = mons[0].hopIn <= 0;
-    const key = [auto, played, escapes, caught, ready, touch.matches].join();
+    const key = [auto, played, escapes, lost, mine, ready, touch.matches].join();
     if (key === hudKey) return;
     hudKey = key;
-    const score = `escaped ${escapes} · caught ${caught}`;
+    const score = `escaped ${escapes} · lost ${lost}`;
     const how = touch.matches ? 'swipe to run, tap the mask to hop' : 'arrow keys to run, space to hop';
-    hudText.textContent = auto ? (played ? `${score} · ${how}` : `Play while you wait: ${how}`) : score;
-    hudHop.hidden = auto;
+    hudText.textContent = auto ? (played ? `${score} · ${how}` : `Play while you wait: ${how}`) : mine ? score : `${score} · catch the mask back!`;
+    hudHop.hidden = auto || !mine;
     hudHop.classList.toggle('off', !ready);
+    hudAuto.setAttribute('aria-pressed', String(auto));
+    hudAuto.setAttribute('aria-label', auto ? 'Auto is on: the green monster plays by itself. Press to play it yourself' : 'Auto is off. Press to let the green monster play by itself');
   }
 
   return {
@@ -766,8 +793,7 @@ window.Chase = (() => {
       if (!host) build(el);
       if (raf) return;
       document.addEventListener('keydown', onKey);
-      auto = true; // each wait begins with the monster on its own; the score is kept
-      mons[0].want = -1;
+      setAuto(); // each wait begins with the monster on its own; the score is kept
       swipe = null;
       hudKey = '';
       last = performance.now();

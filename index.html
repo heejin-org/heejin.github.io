@@ -8,7 +8,7 @@
   <title>Video to 3D</title>
   <meta name="description" content="Turn a video into a 3D scene: drop a clip, look around the place it was filmed in, follow the route the camera took, edit and download it.">
   <link rel="icon" type="image/svg+xml" href="logo.svg">
-  <link rel="stylesheet" href="styles.css?v=5">
+  <link rel="stylesheet" href="styles.css?v=6">
   <!-- three.js is vendored in vendor/three and loaded only when a scene is shown -->
   <script type="importmap">{ "imports": { "three": "./vendor/three/three.module.min.js" } }</script>
   <script>
@@ -79,8 +79,8 @@
           <p>Your 3D scene appears here.</p>
         </div>
         <div class="stage-busy" id="stage-busy" hidden>
-          <!-- chase.js fills this: a maze game to play while waiting; the masked green monster runs for the exit, five others want its mask -->
-          <div class="chase" id="chase" role="img" aria-label="A little game to play while waiting: arrow keys move the green monster through the maze to the exit, space makes it hop, M turns its sound on or off"></div>
+          <!-- chase.js fills this: a game of tag in a maze to play while waiting; whoever catches the monster in the mask takes the mask -->
+          <div class="chase" id="chase" role="group" aria-label="A little game to play while waiting: arrow keys move the green monster through the maze, space makes it hop while it wears the mask. Get the mask to the exit; whoever catches the masked monster takes the mask. M turns the sound on or off"></div>
           <div class="busy-card">
             <p class="busy-line"><b id="busy-time">0:00</b><span id="busy-text">Reconstructing…</span></p>
             <div class="bar" id="busy-bar"><i></i></div>
@@ -250,7 +250,7 @@
 </dialog>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
-<script src="chase.js?v=4"></script>
+<script src="chase.js?v=5"></script>
 <script src="script.js?v=3"></script>
 </body>
 </html>
