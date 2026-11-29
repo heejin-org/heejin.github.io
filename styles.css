@@ -147,9 +147,18 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 0;
 .play-out.fs #out { flex: none; }
 .play-out.fs .meta, .play-out.fs #btn-expand { display: none; }
 
-/* ── working: the mask chase (chase.js) ── */
-.stage-busy { position: absolute; inset: 0; z-index: 2; pointer-events: none; background: color-mix(in srgb, var(--stage) 80%, transparent); backdrop-filter: blur(2px); }
-.chase { position: absolute; inset: 0 0 88px 0; }
+/* ── working: the mask chase, a maze to play while waiting (chase.js) ── */
+.stage-busy { position: absolute; inset: 0; z-index: 2; pointer-events: none; background: color-mix(in srgb, var(--stage) 93%, transparent); backdrop-filter: blur(2px); }
+.chase { position: absolute; inset: 0 0 88px 0; pointer-events: auto; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; cursor: pointer; color: var(--ink); }
+.chase canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; cursor: inherit; }
+.chase-hud { position: absolute; left: 10px; top: 10px; right: 96px; height: 32px; display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); pointer-events: none; z-index: 9000; }
+.chase-hud span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chase-hud i { flex: none; padding: 1px 8px 2px; border-radius: 999px; font: 600 11.5px var(--mono); font-style: normal; color: #fff; background: #16a34a; transition: opacity .2s; }
+.chase-hud i.off { opacity: .3; }
+.chase-snd { flex: none; display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border-radius: 7px; border: 1px solid var(--line-strong); background: color-mix(in srgb, var(--surface) 86%, transparent); color: var(--ink); cursor: pointer; pointer-events: auto; }
+.chase-snd:hover { border-color: var(--ink); }
+.chase-snd[aria-pressed="false"] { color: var(--muted); }
+.chase-snd[aria-pressed="true"] .snd-off, .chase-snd[aria-pressed="false"] .snd-on { display: none; }
 .busy-card { position: absolute; left: 0; right: 0; bottom: 12px; display: grid; justify-items: center; gap: 5px; padding: 0 16px; text-align: center; }
 .busy-card p { margin: 0; max-width: 100%; }
 .busy-line { display: flex; align-items: baseline; gap: 10px; min-width: 0; }

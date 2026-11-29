@@ -308,7 +308,7 @@ async function requestScene(job, signal, onProgress) {
 
 const UNREACHED = 'Could not reach the server.';
 
-// The working animation over the stage: the mask chase of chase.js.
+// The working animation over the stage: the maze game of chase.js.
 function setBusy(on) {
   $('stage-busy').hidden = !on;
   if (on) Chase.start($('chase'));

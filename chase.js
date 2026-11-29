@@ -1,6 +1,9 @@
-// video-to-3d — the working animation. A green monster in a mask runs about the stage and
-// five others, each a different colour, run after it: they want the mask. When they corner
-// it, it leaps over their heads and they bump into each other. Chase.start(el) / Chase.stop().
+// video-to-3d — the working animation, which is a little game. A green monster in a mask is in
+// a maze, a new one each time, and five others, each a different colour, are after its mask.
+// Get it to the exit without being caught: arrow keys (or WASD, or a swipe) to run, space (or
+// a tap on the mask) to hop, which leaves those nearby seeing stars. Until someone plays, and
+// when they stop, the monster finds its own way, and quietly: the tune and the sounds are for
+// the one who plays (M, or the button by the score, turns them off). Chase.start(el) / Chase.stop().
 'use strict';
 
 window.Chase = (() => {
@@ -35,7 +38,6 @@ window.Chase = (() => {
   ];
   const WANT = ['mask!', 'mine!', 'gimme!', 'wait up!', 'share?', 'ooh, mask!', 'my turn!', 'pleeease', 'so cool!', 'get it!'];
   const TEASE = ['nope!', 'hehe', 'catch me!', 'too slow!', 'my mask!', 'la la la'];
-  const LEAP = 0.85; // seconds in the air
 
   const sprite = (fill, face) =>
     `<svg viewBox="-4 -8 72 76"><g fill="none" stroke="${INK}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">` +
@@ -47,18 +49,286 @@ window.Chase = (() => {
     `</g></svg>`;
 
   const calm = matchMedia('(prefers-reduced-motion: reduce)');
+  const touch = matchMedia('(pointer: coarse)');
   const rand = (a, b) => a + Math.random() * (b - a);
   const pick = (list) => list[Math.floor(Math.random() * list.length)];
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
-  let host = null;
+  // directions: 0 up, 1 right, 2 down, 3 left
+  const DX = [0, 1, 0, -1];
+  const DY = [-1, 0, 1, 0];
+  const KEYS = { arrowup: 0, w: 0, arrowright: 1, d: 1, arrowdown: 2, s: 2, arrowleft: 3, a: 3 };
+
+  const PACE = 4; // the runner's speed, cells a second
+  const AIR = 0.55; // seconds a hop lasts
+  const HOP_EVERY = 3.5; // seconds between hops
+  const IDLE = 8; // seconds without a key before the monster runs by itself again
+
+  let host = null, canvas = null, ctx = null, hud = null, hudText = null, hudHop = null, hudSound = null;
   let mons = [];
   let raf = 0, last = 0, clock = 0, talk = 0;
-  let W = 0, H = 0, size = 0;
-  let box = { x0: 0, x1: 0, y0: 0, y1: 0 }; // where their feet may be
+  let W = 0, H = 0, size = 0, cell = 0, ox = 0, oy = 0, dpr = 1;
+  let ink = INK, accent = '#4553d6', paintIn = 0;
+
+  // the maze: for each cell, a bit per direction that is open
+  let cols = 0, rows = 0, open = null, crumbs = null, toExit = null;
+  let startCell = 0, exitCell = 0;
+  let mode = 'play', modeT = 0; // play | caught | won
+  let escapes = 0, caught = 0, level = 0;
+  let auto = true, idle = 0, played = false, hudKey = '';
+  let swipe = null;
+
+  // ── the tune and the sounds, all made here: a few oscillators, no files
+
+  const Sound = (() => {
+    const BARS = [
+      // the root of the bar's chord, then its eight notes (0 is a rest)
+      [48, 72, 76, 79, 76, 72, 76, 79, 84],
+      [45, 81, 76, 72, 76, 81, 76, 72, 0],
+      [41, 77, 81, 84, 81, 77, 81, 84, 81],
+      [43, 79, 83, 86, 83, 79, 77, 74, 0],
+      [48, 84, 0, 79, 76, 84, 0, 79, 76],
+      [45, 81, 0, 76, 72, 81, 84, 81, 76],
+      [41, 77, 79, 81, 84, 86, 84, 81, 77],
+      [43, 79, 0, 83, 0, 86, 83, 79, 0],
+    ];
+    const hz = (note) => 440 * Math.pow(2, (note - 69) / 12);
+    let ac = null, master = null, music = null, soft = null, hiss = null;
+    let on = false, timer = 0, next = 0, beat = 0, crumb = 0, pace = 1;
+    let muted = false;
+    try {
+      muted = localStorage.getItem('video-to-3d-sound') === 'off';
+    } catch {}
+
+    function wake() {
+      if (!ac) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return false;
+        ac = new AC();
+        master = ac.createGain();
+        master.gain.value = muted ? 0 : 1;
+        master.connect(ac.destination);
+        music = ac.createGain();
+        music.gain.value = 0;
+        soft = ac.createBiquadFilter(); // takes the edge off the square wave
+        soft.type = 'lowpass';
+        soft.frequency.value = 2200;
+        soft.connect(music);
+        music.connect(master);
+        hiss = ac.createBuffer(1, Math.floor(ac.sampleRate * 0.2), ac.sampleRate);
+        const data = hiss.getChannelData(0);
+        for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      }
+      if (ac.state === 'suspended') ac.resume().catch(() => {});
+      return true;
+    }
+
+    // one note: from f0 to f1 over its length, quick in, fading out
+    function tone(out, type, f0, f1, t, len, vol) {
+      const osc = ac.createOscillator(), gain = ac.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(f0, t);
+      if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(f1, t + len);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(vol, t + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + len);
+      osc.connect(gain).connect(out);
+      osc.start(t);
+      osc.stop(t + len + 0.02);
+    }
+
+    function tick(out, t, len, vol) {
+      const src = ac.createBufferSource(), gain = ac.createGain(), high = ac.createBiquadFilter();
+      src.buffer = hiss;
+      high.type = 'highpass';
+      high.frequency.value = 6000;
+      gain.gain.setValueAtTime(vol, t);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + len);
+      src.connect(high).connect(gain).connect(out);
+      src.start(t);
+      src.stop(t + len);
+    }
+
+    // the tune is written a little ahead of the clock, an eighth note at a time
+    function schedule() {
+      if (document.hidden) return;
+      if (next < ac.currentTime) next = ac.currentTime + 0.05;
+      const len = 0.21 / pace;
+      while (next < ac.currentTime + 0.25) {
+        const bar = BARS[Math.floor(beat / 8) % BARS.length], i = beat % 8;
+        const note = bar[1 + i];
+        if (note) tone(soft, 'square', hz(note), hz(note), next, len * 0.92, 0.07);
+        if (i % 2 === 0) tone(music, 'triangle', hz(bar[0] + (i % 4 ? 7 : 0)), hz(bar[0] + (i % 4 ? 7 : 0)), next, len * 1.7, 0.22);
+        else tick(music, next, 0.04, 0.05);
+        next += len;
+        beat++;
+      }
+    }
+
+    const FX = {
+      hop: (t) => tone(master, 'square', 300, 900, t, 0.22, 0.09),
+      stars: (t) => {
+        tone(master, 'triangle', 500, 140, t + 0.1, 0.3, 0.2);
+        tick(master, t + 0.1, 0.12, 0.1);
+      },
+      crumb: (t) => tone(master, 'triangle', (crumb ^= 1) ? 990 : 1320, 1500, t, 0.06, 0.07),
+      caught: (t) => [466, 392, 330, 233].forEach((f, i) => tone(master, 'sawtooth', f, f * 0.94, t + i * 0.15, 0.2, 0.07)),
+      won: (t) => [72, 76, 79, 84, 79, 84, 88].forEach((n, i) => tone(master, 'square', hz(n), hz(n), t + i * 0.085, i === 6 ? 0.45 : 0.12, 0.08)),
+      back: (t) => tone(master, 'triangle', 392, 784, t, 0.18, 0.12),
+    };
+
+    return {
+      // the player is at the keys: the tune starts (a key or a tap is also what lets a page make sound)
+      play() {
+        if (on || !wake()) return;
+        on = true;
+        music.gain.cancelScheduledValues(ac.currentTime);
+        music.gain.setTargetAtTime(0.55, ac.currentTime, 0.12);
+        next = 0;
+        beat = 0;
+        clearInterval(timer);
+        timer = setInterval(schedule, 60);
+        schedule();
+      },
+      rest() {
+        if (!on) return;
+        on = false;
+        clearInterval(timer);
+        music.gain.cancelScheduledValues(ac.currentTime);
+        music.gain.setTargetAtTime(0, ac.currentTime, 0.1);
+      },
+      fx(name) {
+        if (on && !document.hidden) FX[name](ac.currentTime);
+      },
+      // a hush while the mask is lost, the full tune again after
+      hush(low) {
+        if (on) music.gain.setTargetAtTime(low ? 0.12 : 0.55, ac.currentTime, 0.08);
+      },
+      faster(level) {
+        pace = Math.min(1.24, 1 + level * 0.03);
+      },
+      get muted() {
+        return muted;
+      },
+      mute(off) {
+        muted = off;
+        if (master) master.gain.setTargetAtTime(off ? 0 : 1, ac.currentTime, 0.03);
+        try {
+          localStorage.setItem('video-to-3d-sound', off ? 'off' : 'on');
+        } catch {}
+      },
+    };
+  })();
+
+  // ── the maze
+
+  function distances(from) {
+    const dist = new Int16Array(cols * rows).fill(-1);
+    const queue = [];
+    for (const c of from) if (dist[c] < 0) (dist[c] = 0), queue.push(c);
+    for (let i = 0; i < queue.length; i++) {
+      const c = queue[i];
+      for (let d = 0; d < 4; d++) {
+        if (!(open[c] & (1 << d))) continue;
+        const n = c + DX[d] + DY[d] * cols;
+        if (dist[n] < 0) (dist[n] = dist[c] + 1), queue.push(n);
+      }
+    }
+    return dist;
+  }
+
+  function newMaze() {
+    const count = cols * rows;
+    open = new Uint8Array(count);
+    const link = (c, d) => {
+      open[c] |= 1 << d;
+      open[c + DX[d] + DY[d] * cols] |= 1 << ((d + 2) % 4);
+    };
+    const inside = (c, d) => {
+      const x = (c % cols) + DX[d], y = Math.floor(c / cols) + DY[d];
+      return x >= 0 && y >= 0 && x < cols && y < rows;
+    };
+    // one winding path to every cell…
+    const seen = new Uint8Array(count);
+    const stack = [Math.floor(Math.random() * count)];
+    seen[stack[0]] = 1;
+    while (stack.length) {
+      const c = stack[stack.length - 1];
+      const ways = [0, 1, 2, 3].filter((d) => inside(c, d) && !seen[c + DX[d] + DY[d] * cols]);
+      if (!ways.length) {
+        stack.pop();
+        continue;
+      }
+      const d = pick(ways);
+      link(c, d);
+      seen[c + DX[d] + DY[d] * cols] = 1;
+      stack.push(c + DX[d] + DY[d] * cols);
+    }
+    // …then holes in it, most of all at dead ends: a way round is what makes a chase
+    const ends = (c) => [1, 2, 4, 8].includes(open[c]);
+    for (let c = 0; c < count; c++) {
+      for (const d of [1, 2]) {
+        if (!inside(c, d) || open[c] & (1 << d)) continue;
+        const n = c + DX[d] + DY[d] * cols;
+        if (Math.random() < (ends(c) || ends(n) ? 0.6 : 0.14)) link(c, d);
+      }
+    }
+
+    // in at the left, out at the right, as far apart as the maze allows
+    startCell = Math.floor(Math.random() * rows) * cols;
+    const fromStart = distances([startCell]);
+    exitCell = cols - 1;
+    for (let y = 0; y < rows; y++) {
+      const c = y * cols + cols - 1;
+      if (fromStart[c] > fromStart[exitCell]) exitCell = c;
+    }
+    toExit = distances([exitCell]);
+    crumbs = new Uint8Array(count).fill(1);
+
+    // the five start well away from the door the runner comes in by
+    const far = [];
+    for (let c = 0; c < count; c++) if (c !== exitCell) far.push(c);
+    far.sort((a, b) => fromStart[b] - fromStart[a]);
+    const pool = far.slice(0, Math.max(5, Math.floor(count * 0.45)));
+    mons.forEach((m, i) => {
+      if (!i) return;
+      m.home = pool.splice(Math.floor(Math.random() * pool.length), 1)[0];
+    });
+    placeAll();
+    mode = 'play';
+  }
+
+  function place(m, c) {
+    Object.assign(m, { cx: c % cols, cy: Math.floor(c / cols), d: -1, t: 0, last: -1, want: -1, air: 0, lift: 0, spin: 0, stun: 0, jig: 0 });
+    m.el.classList.remove('dizzy');
+  }
+
+  function placeAll() {
+    mons.forEach((m, i) => place(m, i ? m.home : startCell));
+    mons[0].shield = 1.6;
+    mons[0].hopIn = 0;
+    crumbs[startCell] = 0;
+  }
+
+  // ── the page
 
   function build(el) {
     host = el;
+    canvas = document.createElement('canvas');
+    ctx = canvas.getContext('2d');
+    hud = document.createElement('div');
+    hud.className = 'chase-hud';
+    hud.innerHTML =
+      '<span></span><i>hop</i><button type="button" class="chase-snd">' +
+      '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M4 9.5v5h3.5L12 18V6L7.5 9.5z" fill="currentColor"/><path class="snd-on" d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/><path class="snd-off" d="M16 9.5l5 5M21 9.5l-5 5"/></svg></button>';
+    hudText = hud.children[0];
+    hudHop = hud.children[1];
+    hudSound = hud.children[2];
+    hudSound.addEventListener('click', () => sound(Sound.muted));
+    for (const type of ['pointerdown', 'pointerup']) hudSound.addEventListener(type, (e) => e.stopPropagation()); // not a tap on the maze
+    sound(!Sound.muted);
+    host.append(canvas, hud);
     mons = CAST.map(([fill, face], i) => {
       const m = document.createElement('div');
       m.className = 'mon';
@@ -66,19 +336,124 @@ window.Chase = (() => {
       host.append(m);
       return {
         el: m, shadow: m.children[0], body: m.children[1], sayEl: m.children[3],
-        x: 0, y: 0, vx: 0, vy: 0, face: 1, phase: rand(0, 6), lift: 0, spin: 0, sayT: 0,
-        // the runner
-        turn: 0, leap: 0, safe: 0, taunt: 0, tauntIn: rand(4, 7),
-        // a chaser: how far ahead it aims, where around the runner, how its pace comes and goes
-        stun: 0, lead: rand(0, 0.45), ang: (i / 5) * Math.PI * 2, rad: rand(0.2, 0.9), freq: rand(0.5, 1.1), ph: rand(0, 6),
+        cx: 0, cy: 0, d: -1, t: 0, last: -1, want: -1, face: 1, phase: rand(0, 6), sayT: 0,
+        air: 0, lift: 0, spin: 0, stun: 0, jig: 0, shield: 0, hopIn: 0, home: 0,
+        // a chaser: how fast it is, how far it notices the mask from, how often it then goes for it
+        pace: 0.5 + 0.05 * i + rand(-0.02, 0.02), sight: 4 + i, keen: rand(0.55, 0.9),
       };
     });
+
+    host.addEventListener('pointerdown', (e) => {
+      swipe = { x: e.clientX, y: e.clientY, moved: false };
+    });
+    host.addEventListener('pointermove', (e) => {
+      if (!swipe) return;
+      const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y;
+      if (Math.hypot(dx, dy) < 18) return;
+      steer(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 1 : 3) : dy > 0 ? 2 : 0);
+      swipe = { x: e.clientX, y: e.clientY, moved: true }; // a finger that turns without lifting turns the monster too
+    });
+    host.addEventListener('pointerup', (e) => {
+      const tap = swipe && !swipe.moved;
+      swipe = null;
+      if (!tap) return;
+      // a tap on the monster is a hop; anywhere else, it runs that way
+      const box = host.getBoundingClientRect();
+      const [px, py] = spot(mons[0]);
+      const dx = (e.clientX - box.left - ox) / cell - px - 0.5, dy = (e.clientY - box.top - oy) / cell - py - 0.5;
+      if (Math.hypot(dx, dy) < 0.75) hop(true);
+      else steer(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 1 : 3) : dy > 0 ? 2 : 0);
+    });
+    host.addEventListener('pointercancel', () => (swipe = null));
+  }
+
+  function sound(on) {
+    Sound.mute(!on);
+    hudSound.setAttribute('aria-pressed', String(on));
+    hudSound.title = on ? 'Sound is on (M)' : 'Sound is off (M)';
+    hudSound.setAttribute('aria-label', on ? 'Turn the game sound off' : 'Turn the game sound on');
+  }
+
+  function onKey(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const on = e.target instanceof Element ? e.target : document.body;
+    if (on.closest('input, textarea, select, dialog, [contenteditable]')) return;
+    const control = on.closest('button, a, summary');
+    const key = e.key.toLowerCase();
+    if (key in KEYS) {
+      e.preventDefault(); // the arrows are the monster's while it runs, not the page's
+      if (control) control.blur(); // so that space is a hop from here on, not a press of that button
+      if (!e.repeat) steer(KEYS[key]);
+    } else if (key === 'm' && !e.repeat) {
+      sound(Sound.muted);
+    } else if (key === ' ' && !control) {
+      e.preventDefault();
+      if (!e.repeat) hop(true);
+    }
+  }
+
+  function took() {
+    auto = false;
+    idle = 0;
+    played = true;
+    Sound.play();
+  }
+
+  function steer(d) {
+    const r = mons[0];
+    if (auto) r.last = -1; // it stops going its own way
+    took();
+    r.want = d;
+    if (mode !== 'play') return;
+    if (r.d >= 0 && d === (r.d + 2) % 4) {
+      // about turn, between two cells
+      r.cx += DX[r.d];
+      r.cy += DY[r.d];
+      r.d = d;
+      r.t = 1 - r.t;
+    }
+  }
+
+  // Up and over: no one can catch it in the air, and those close by see stars.
+  function hop(mine) {
+    const r = mons[0];
+    if (mine) took();
+    if (mode !== 'play' || r.air > 0 || r.hopIn > 0) return;
+    r.air = AIR;
+    r.hopIn = HOP_EVERY;
+    say(r, pick(['boing!', 'hop!', 'whee!']), 0.9);
+    Sound.fx('hop');
+    const [px, py] = spot(r);
+    let said = false;
+    for (const c of mons.slice(1)) {
+      const [x, y] = spot(c);
+      if (Math.hypot(x - px, y - py) > 1.7) continue;
+      c.stun = rand(1.7, 2.3);
+      c.el.classList.add('dizzy');
+      if (!said) say(c, pick(['oof!', 'ow!', 'hey!']), 0.9);
+      said = true;
+    }
+    if (said) Sound.fx('stars');
   }
 
   function layout() {
-    W = host.clientWidth;
-    H = host.clientHeight;
-    const s = Math.round(clamp(Math.min(W, H * 1.3) * 0.17, 38, 140));
+    const w = host.clientWidth, h = host.clientHeight;
+    const ratio = window.devicePixelRatio || 1;
+    if (w === W && h === H && ratio === dpr && open) return;
+    W = w;
+    H = h;
+    dpr = ratio;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    // room above for the buttons of the stage and the score, a little at the sides
+    const top = 46, side = 10, foot = 6;
+    const aim = clamp(Math.sqrt((W * H) / 90), 34, 76);
+    const c = clamp(Math.round((W - side * 2) / aim), 5, 18);
+    const r = clamp(Math.floor((H - top - foot) / aim), 3, 11);
+    cell = Math.max(8, Math.floor(Math.min((W - side * 2) / c, (H - top - foot) / r)));
+    ox = Math.round((W - c * cell) / 2);
+    oy = top + Math.round((H - top - foot - r * cell) / 2);
+    const s = Math.round(cell * 0.74);
     if (s !== size) {
       size = s;
       for (const m of mons) {
@@ -86,25 +461,11 @@ window.Chase = (() => {
         m.el.style.height = s * RATIO + 'px';
       }
     }
-    box = { x0: s * 0.75, x1: W - s * 0.75, y0: Math.min(s * 1.55, H - 8), y1: H - 6 };
-  }
-
-  function reset() {
-    layout();
-    clock = 0;
-    talk = 0.6;
-    mons.forEach((m, i) => {
-      Object.assign(m, { vx: 0, vy: 0, lift: 0, spin: 0, leap: 0, safe: 1, taunt: 0, stun: 0, sayT: 0 });
-      m.el.classList.remove('dizzy');
-      m.sayEl.classList.remove('on');
-      if (i === 0) {
-        m.x = W * 0.62;
-        m.y = (box.y0 + box.y1) / 2;
-      } else {
-        m.x = box.x0 + rand(0, size);
-        m.y = box.y0 + ((box.y1 - box.y0) * (i - 1)) / 4;
-      }
-    });
+    if (c !== cols || r !== rows || !open) {
+      cols = c;
+      rows = r;
+      newMaze();
+    }
   }
 
   function say(m, text, seconds = 1.25) {
@@ -113,185 +474,310 @@ window.Chase = (() => {
     m.sayT = seconds;
   }
 
-  // The runner jumps to wherever the chasers are not; those it jumps over see stars.
-  function leap(r, chasers) {
-    let best = null, bestD = -1;
-    for (let i = 0; i < 14; i++) {
-      const p = { x: rand(box.x0, box.x1), y: rand(box.y0, box.y1) };
-      let d = Infinity;
-      for (const c of chasers) d = Math.min(d, Math.hypot(p.x - c.x, p.y - c.y));
-      if (d > bestD) (bestD = d), (best = p);
-    }
-    Object.assign(r, { leap: LEAP, fx: r.x, fy: r.y, tx: best.x, ty: best.y, taunt: 0 });
-    say(r, pick(['boing!', 'hop!', 'whee!']), 0.9);
-    let said = false;
-    for (const c of chasers) {
-      if (Math.hypot(c.x - r.x, c.y - r.y) > size * 1.5) continue;
-      c.stun = rand(0.9, 1.4);
-      c.el.classList.add('dizzy');
-      if (!said) say(c, pick(['oof!', 'ow!', 'hey!']), 0.9);
-      said = true;
+  // where a monster is, in cells
+  const spot = (m) => (m.d < 0 ? [m.cx, m.cy] : [m.cx + DX[m.d] * m.t, m.cy + DY[m.d] * m.t]);
+  const at = (m) => m.cx + m.cy * cols;
+  const can = (m, d) => d >= 0 && !!(open[at(m)] & (1 << d));
+
+  function walk(m, distance, choose, arrive) {
+    while (distance > 0) {
+      if (m.d < 0) {
+        m.d = choose(m);
+        m.t = 0;
+        if (m.d < 0) return;
+      }
+      if (m.t + distance < 1) {
+        m.t += distance;
+        return;
+      }
+      distance -= 1 - m.t;
+      m.cx += DX[m.d];
+      m.cy += DY[m.d];
+      m.last = m.d;
+      m.d = -1;
+      m.t = 0;
+      if (arrive && arrive(m)) return;
     }
   }
 
-  function move(m, dt) {
-    m.x = clamp(m.x + m.vx * dt, box.x0, box.x1);
-    m.y = clamp(m.y + m.vy * dt, box.y0, box.y1);
-  }
+  // ── a step of the game
 
   function step(now) {
     raf = requestAnimationFrame(step);
-    let dt = Math.min(0.1, (now - last) / 1000); // a busy page skips frames: they still get where they were going
+    let dt = Math.min(0.1, (now - last) / 1000);
     last = now;
-    if (calm.matches) dt *= 0.35; // a stroll instead of a chase
     layout();
-    if (W < 60 || H < 40) return;
+    if (W < 60 || H < 60) return;
+    if (calm.matches && auto) dt *= 0.45; // a stroll, until someone takes the keys
     clock += dt;
 
-    const s = size;
-    const top = s * 3; // the runner's pace, px a second
     const r = mons[0];
     const chasers = mons.slice(1);
 
-    // who is closest to the mask, and where the pack is
-    let nd = Infinity, cx = 0, cy = 0;
-    for (const c of chasers) {
-      cx += c.x / chasers.length;
-      cy += c.y / chasers.length;
-      if (c.stun <= 0) nd = Math.min(nd, Math.hypot(c.x - r.x, c.y - r.y));
+    if (!auto && (idle += dt) > IDLE) {
+      auto = true;
+      r.want = -1;
+      Sound.rest();
     }
 
-    // ── the one in the mask
-    r.safe -= dt;
-    if (r.leap > 0) {
-      r.leap -= dt;
-      const t = clamp(1 - r.leap / LEAP, 0, 1);
-      const e = t * t * (3 - 2 * t);
-      r.x = r.fx + (r.tx - r.fx) * e;
-      r.y = r.fy + (r.ty - r.fy) * e;
-      r.vx = (r.tx - r.fx) / LEAP;
-      r.vy = (r.ty - r.fy) / LEAP;
-      r.lift = Math.sin(Math.PI * t) * s * 1.5;
-      r.spin = 360 * e * (r.tx > r.fx ? 1 : -1);
-      if (r.leap <= 0) Object.assign(r, { lift: 0, spin: 0, safe: 0.5, turn: 0 });
-    } else if (nd < s * 0.62 && r.safe <= 0) {
-      leap(r, chasers);
-    } else {
-      r.tauntIn -= dt;
-      if (r.taunt > 0) {
-        r.taunt -= dt;
-        if (nd < s * 1.5) r.taunt = 0; // close enough: off again
-      } else if (r.tauntIn <= 0 && nd > s * 3.2) {
-        r.taunt = 1.3;
-        r.tauntIn = rand(5, 9);
-        say(r, pick(TEASE), 1.2);
+    if (mode === 'play') {
+      const awake = chasers.filter((c) => c.stun <= 0);
+      const danger = distances(awake.flatMap((c) => (c.d < 0 ? [at(c)] : [at(c), at(c) + DX[c.d] + DY[c.d] * cols])));
+      r.hopIn -= dt;
+      r.shield -= dt;
+      if (r.air > 0) {
+        r.air -= dt;
+        const t = clamp(1 - r.air / AIR, 0, 1);
+        r.lift = Math.sin(Math.PI * t) * cell * 0.85;
+        r.spin = 360 * t * r.face;
+        if (r.air <= 0) Object.assign(r, { lift: 0, spin: 0, shield: Math.max(r.shield, 0.25) });
       }
-      let ax = 0, ay = 0, pace = 0;
-      if (r.taunt <= 0) {
-        r.turn = (r.turn + rand(-1, 1) * 9 * dt) * (1 - Math.min(1, dt));
-        const head = Math.atan2(r.vy, r.vx) + r.turn;
-        ax = Math.cos(head);
-        ay = Math.sin(head);
-        for (const c of chasers) {
-          const ex = r.x - c.x, ey = r.y - c.y;
-          const d = Math.hypot(ex, ey) || 1;
-          if (d < s * 4) {
-            const f = Math.pow(1 - d / (s * 4), 2) * 4;
-            ax += (ex / d) * f;
-            ay += (ey / d) * f;
+
+      // ── the one in the mask
+      const choose = auto
+        ? () => {
+            // by itself: towards the exit, but not into anyone's arms
+            let best = -1, bestScore = -Infinity;
+            for (let d = 0; d < 4; d++) {
+              if (!can(r, d)) continue;
+              const n = at(r) + DX[d] + DY[d] * cols;
+              const near = danger[n] < 0 ? 9 : danger[n];
+              const fear = near <= 1 ? 50 : near === 2 ? 6 : near === 3 ? 2 : 0;
+              const score = -fear - toExit[n] - (d === (r.last + 2) % 4 ? 0.6 : 0) + rand(0, 0.5);
+              if (score > bestScore) (bestScore = score), (best = d);
+            }
+            return best;
           }
-        }
-        const m = s * 1.4;
-        const wall = (d) => (d < m ? (1 - d / m) * 3 : 0);
-        ax += wall(r.x - box.x0) - wall(box.x1 - r.x);
-        ay += wall(r.y - box.y0) - wall(box.y1 - r.y);
-        const n = Math.hypot(ax, ay) || 1;
-        ax /= n;
-        ay /= n;
-        pace = top * (nd < s * 2 ? 1.25 : 1);
-      }
-      const k = Math.min(1, 7 * dt);
-      r.vx += (ax * pace - r.vx) * k;
-      r.vy += (ay * pace - r.vy) * k;
-      move(r, dt);
-    }
+        : () => (can(r, r.want) ? r.want : can(r, r.last) ? r.last : -1);
+      walk(r, PACE * dt, choose, () => {
+        if (crumbs[at(r)] && at(r) !== exitCell) Sound.fx('crumb');
+        crumbs[at(r)] = 0;
+        if (at(r) !== exitCell) return false;
+        mode = 'won';
+        modeT = 1.5;
+        if (!auto) escapes++; // the score is the player's, not the monster's own
+        level++;
+        Sound.fx('won');
+        Sound.faster(level);
+        r.jig = 1.5;
+        say(r, pick(['made it!', 'yay!', 'ta-da!', 'bye bye!']), 1.4);
+        say(pick(chasers), pick(['aww!', 'no fair!', 'come back!']), 1.4);
+        return true;
+      });
 
-    // ── the five who want it
-    for (const c of chasers) {
-      let dx = 0, dy = 0, pace = 0;
-      if (c.stun > 0) {
-        c.stun -= dt;
-        if (c.stun <= 0) c.el.classList.remove('dizzy');
-      } else {
-        const a = c.ang + clock * 0.5;
-        dx = r.x + r.vx * c.lead + Math.cos(a) * s * c.rad - c.x;
-        dy = r.y + r.vy * c.lead + Math.sin(a) * s * c.rad - c.y;
-        const n = Math.hypot(dx, dy) || 1;
-        dx /= n;
-        dy /= n;
-        for (const o of chasers) {
-          if (o === c) continue;
-          const ex = c.x - o.x, ey = c.y - o.y;
-          const d = Math.hypot(ex, ey) || 1;
-          if (d < s * 0.95) {
-            const f = (1 - d / (s * 0.95)) * 2.5;
-            dx += (ex / d) * f;
-            dy += (ey / d) * f;
+      // ── the five who want it
+      const toMask = distances([at(r)]);
+      const quick = Math.min(1.25, 1 + level * 0.04);
+      for (const c of chasers) {
+        if (c.stun > 0) {
+          if ((c.stun -= dt) <= 0) c.el.classList.remove('dizzy');
+          continue;
+        }
+        walk(c, PACE * c.pace * quick * dt, () => {
+          const ways = [0, 1, 2, 3].filter((d) => can(c, d));
+          if (toMask[at(c)] <= c.sight && r.shield <= 0 && Math.random() < c.keen) {
+            // it has seen the mask: the shortest way there
+            return ways.reduce((a, b) => (toMask[at(c) + DX[b] + DY[b] * cols] < toMask[at(c) + DX[a] + DY[a] * cols] ? b : a));
           }
-        }
-        // each one's wind comes and goes; when the mask stands still they all sprint
-        pace = top * (r.taunt > 0 ? 1 : 0.76 + 0.2 * Math.sin(clock * c.freq + c.ph));
+          // a wanderer turns back only at a dead end, and would rather not walk into a friend
+          const onward = ways.filter((d) => d !== (c.last + 2) % 4);
+          const alone = onward.filter((d) => !chasers.some((o) => o !== c && at(o) === at(c) + DX[d] + DY[d] * cols));
+          return pick(alone.length ? alone : onward.length ? onward : ways);
+        });
       }
-      const k = Math.min(1, 5 * dt);
-      c.vx += (dx * pace - c.vx) * k;
-      c.vy += (dy * pace - c.vy) * k;
-      move(c, dt);
+
+      // ── caught?
+      if (mode === 'play') {
+        const [px, py] = spot(r);
+        let by = null;
+        for (const c of awake) {
+          const [x, y] = spot(c);
+          if (c.stun <= 0 && Math.hypot(x - px, y - py) < 0.58) by = c;
+        }
+        if (by && auto && r.hopIn <= 0 && r.air <= 0) hop(false);
+        else if (by && r.air <= 0 && r.shield <= 0) {
+          mode = 'caught';
+          modeT = 1.5;
+          if (!auto) caught++;
+          Sound.fx('caught');
+          Sound.hush(true);
+          r.stun = 1.5;
+          r.el.classList.add('dizzy');
+          by.jig = 1.5;
+          say(by, pick(['got it!', 'my mask!', 'mine now!', 'tag!']), 1.4);
+        }
+      }
+
+      // ── a word now and then
+      talk -= dt;
+      if (talk <= 0) {
+        talk = rand(1.2, 2.6);
+        const free = awake.filter((c) => c.sayT <= 0);
+        if (Math.random() < 0.25 && r.air <= 0 && r.sayT <= 0) say(r, pick(TEASE));
+        else if (free.length) say(pick(free), pick(WANT));
+      }
+    } else if ((modeT -= dt) <= 0) {
+      if (mode === 'won') newMaze();
+      else {
+        placeAll(); // everyone back to where they began, the mask on the right face again
+        mode = 'play';
+        Sound.fx('back');
+        Sound.hush(false);
+        say(r, pick(['again!', 'my mask!', 'hey!']), 1);
+      }
     }
 
-    // ── a word now and then
-    talk -= dt;
-    if (talk <= 0) {
-      talk = rand(0.7, 1.7);
-      const awake = chasers.filter((c) => c.stun <= 0 && c.sayT <= 0);
-      if (Math.random() < 0.2 && r.leap <= 0 && r.sayT <= 0) say(r, pick(TEASE));
-      else if (awake.length) say(pick(awake), pick(WANT));
-    }
+    paint(dt);
+    draw(dt);
+  }
 
-    // ── draw
+  // ── the maze, the crumbs and the exit
+
+  function paint(dt) {
+    if ((paintIn -= dt) <= 0) {
+      paintIn = 0.5; // the theme may change while they run
+      const style = getComputedStyle(host);
+      ink = style.color || INK;
+      accent = style.getPropertyValue('--accent').trim() || accent;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.translate(ox, oy);
+
+    // crumbs where the mask has not been yet
+    ctx.fillStyle = accent;
+    ctx.globalAlpha = 0.55;
+    ctx.beginPath();
+    for (let c = 0; c < crumbs.length; c++) {
+      if (!crumbs[c] || c === exitCell) continue;
+      const x = ((c % cols) + 0.5) * cell, y = (Math.floor(c / cols) + 0.5) * cell;
+      ctx.moveTo(x + cell * 0.06, y);
+      ctx.arc(x, y, Math.max(1.5, cell * 0.06), 0, Math.PI * 2);
+    }
+    ctx.fill();
+
+    // the exit: a lit doorway in the right wall
+    const ex = cols * cell, ey = (Math.floor(exitCell / cols) + 0.5) * cell;
+    const glow = 0.5 + 0.5 * Math.sin(clock * 4);
+    ctx.globalAlpha = 0.16 + 0.14 * glow;
+    ctx.fillStyle = '#22c55e';
+    ctx.beginPath();
+    ctx.arc(ex - cell * 0.5, ey, cell * (0.52 + 0.1 * glow), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    const dw = cell * 0.5, dh = cell * 0.74;
+    ctx.beginPath();
+    ctx.moveTo(ex - dw - cell * 0.08, ey + dh / 2);
+    ctx.lineTo(ex - dw - cell * 0.08, ey - dh / 2 + dw / 2);
+    ctx.arc(ex - dw / 2 - cell * 0.08, ey - dh / 2 + dw / 2, dw / 2, Math.PI, 0);
+    ctx.lineTo(ex - cell * 0.08, ey + dh / 2);
+    ctx.closePath();
+    ctx.fillStyle = '#ffd84a';
+    ctx.fill();
+    ctx.lineWidth = Math.max(1.5, cell * 0.04);
+    ctx.strokeStyle = INK;
+    ctx.stroke();
+    ctx.fillStyle = INK;
+    ctx.beginPath();
+    ctx.arc(ex - cell * 0.2, ey + dh * 0.08, Math.max(1.2, cell * 0.035), 0, Math.PI * 2);
+    ctx.fill();
+
+    // the walls
+    ctx.globalAlpha = 0.6;
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = Math.max(2.5, cell * 0.08);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    const line = (x0, y0, x1, y1) => {
+      ctx.moveTo(x0 * cell, y0 * cell);
+      ctx.lineTo(x1 * cell, y1 * cell);
+    };
+    for (let c = 0; c < open.length; c++) {
+      const x = c % cols, y = Math.floor(c / cols);
+      if (!(open[c] & 1)) line(x, y, x + 1, y);
+      if (!(open[c] & 8)) line(x, y, x, y + 1);
+      if (y === rows - 1) line(x, y + 1, x + 1, y + 1);
+      if (x === cols - 1 && c !== exitCell) line(x + 1, y, x + 1, y + 1);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // the sign over the door
+    if (cell >= 30) {
+      const fs = Math.round(clamp(cell * 0.2, 9, 13));
+      const sy = ey - dh / 2 - fs * 0.35;
+      ctx.font = `700 ${fs}px ui-monospace, Menlo, Consolas, monospace`;
+      const sw = ctx.measureText('EXIT').width + fs * 0.9;
+      const sx = Math.min(ex - cell * 0.08 - dw / 2, ex + 6 - sw / 2);
+      ctx.fillStyle = '#16a34a';
+      ctx.beginPath();
+      ctx.roundRect(sx - sw / 2, sy - fs * 0.75, sw, fs * 1.5, fs * 0.75);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('EXIT', sx, sy + 0.5);
+    }
+  }
+
+  // ── the monsters and the score
+
+  function draw(dt) {
+    const s = size;
+    const still = calm.matches;
     for (const m of mons) {
-      const speed = Math.hypot(m.vx, m.vy);
-      const dance = m.taunt > 0;
-      const go = m.stun > 0 || m.leap > 0 ? 0 : dance ? 1 : Math.min(1, speed / (top * 0.45));
+      const [px, py] = spot(m);
+      const x = ox + (px + 0.5) * cell, y = oy + (py + 0.5) * cell + s * RATIO * 0.5; // its feet
+      const dance = m.jig > 0;
+      if (dance) m.jig -= dt;
+      const go = m.stun > 0 || m.air > 0 || mode === 'caught' ? 0 : dance ? 1 : m.d >= 0 && mode === 'play' ? 1 : 0;
       m.phase += dt * (5 + 7 * go);
-      const up = Math.abs(Math.sin(m.phase));
-      const hop = up * s * 0.2 * go + m.lift;
+      const up = still ? 0.45 : Math.abs(Math.sin(m.phase));
+      const bounce = (still ? 0 : up * s * 0.16 * go) + m.lift;
       const sx = 1 - (up - 0.45) * 0.1 * go;
       const sy = 1 + (up - 0.45) * 0.17 * go;
       if (dance) m.face = Math.sin(m.phase * 0.5) > 0 ? 1 : -1; // a little jig, this way and that
-      else if (Math.abs(m.vx) > s * 0.3) m.face = m.vx > 0 ? 1 : -1;
-      const tilt = clamp(m.vx / top, -1, 1) * 9 + m.spin + (m.stun > 0 ? Math.sin(clock * 16) * 9 : 0);
-      m.el.style.transform = `translate3d(${(m.x - s / 2).toFixed(1)}px,${(m.y - s * RATIO).toFixed(1)}px,0)`;
-      m.el.style.zIndex = String(Math.round(m.y) + (m.leap > 0 ? 5000 : 0));
-      m.body.style.transform = `translateY(${(-hop).toFixed(1)}px) rotate(${tilt.toFixed(1)}deg) scale(${(m.face * sx).toFixed(3)},${sy.toFixed(3)})`;
-      const shade = 1 - Math.min(0.6, hop / (s * 2.2));
+      else if (m.d === 1 || m.d === 3) m.face = m.d === 1 ? 1 : -1;
+      const tilt = (m.d >= 0 && go ? DX[m.d] * 7 : 0) + m.spin + (m.stun > 0 ? Math.sin(clock * 16) * 9 : 0);
+      m.el.style.transform = `translate3d(${(x - s / 2).toFixed(1)}px,${(y - s * RATIO).toFixed(1)}px,0)`;
+      m.el.style.zIndex = String(Math.round(y) + (m.air > 0 ? 5000 : 0));
+      m.el.style.opacity = m === mons[0] && m.shield > 0 && mode === 'play' && Math.sin(clock * 22) > 0 ? '0.45' : '';
+      m.body.style.transform = `translateY(${(-bounce).toFixed(1)}px) rotate(${tilt.toFixed(1)}deg) scale(${(m.face * sx).toFixed(3)},${sy.toFixed(3)})`;
+      const shade = 1 - Math.min(0.6, bounce / (s * 2.2));
       m.shadow.style.transform = `scale(${shade.toFixed(2)})`;
       m.shadow.style.opacity = shade.toFixed(2);
-      m.sayEl.style.marginBottom = hop.toFixed(1) + 'px';
+      m.sayEl.style.marginBottom = bounce.toFixed(1) + 'px';
       if (m.sayT > 0 && (m.sayT -= dt) <= 0) m.sayEl.classList.remove('on');
     }
+
+    const ready = mons[0].hopIn <= 0;
+    const key = [auto, played, escapes, caught, ready, touch.matches].join();
+    if (key === hudKey) return;
+    hudKey = key;
+    const score = `escaped ${escapes} · caught ${caught}`;
+    const how = touch.matches ? 'swipe to run, tap the mask to hop' : 'arrow keys to run, space to hop';
+    hudText.textContent = auto ? (played ? `${score} · ${how}` : `Play while you wait: ${how}`) : score;
+    hudHop.hidden = auto;
+    hudHop.classList.toggle('off', !ready);
   }
 
   return {
     start(el) {
       if (!host) build(el);
       if (raf) return;
-      reset();
+      document.addEventListener('keydown', onKey);
+      auto = true; // each wait begins with the monster on its own; the score is kept
+      mons[0].want = -1;
+      swipe = null;
+      hudKey = '';
       last = performance.now();
       raf = requestAnimationFrame(step);
     },
     stop() {
       cancelAnimationFrame(raf);
       raf = 0;
+      document.removeEventListener('keydown', onKey);
+      Sound.rest();
     },
   };
 })();
