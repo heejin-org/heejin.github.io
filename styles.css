@@ -211,6 +211,11 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 0;
 .ed-opt input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px; }
 .ed-opt select { width: auto; padding: 4px 8px; font-size: 13px; }
 .editor input[type="color"] { width: 38px; height: 32px; padding: 2px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); cursor: pointer; }
+.ed-line { flex-basis: 100%; height: 0; }
+.ed-cam { min-width: 104px; text-align: center; font: 12px var(--mono); color: var(--muted); }
+.tog-step { padding: 0 8px; }
+.cam-inset { position: absolute; left: 10px; bottom: 10px; box-sizing: border-box; border: 1.5px solid #fff; border-radius: 3px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .55), 0 4px 14px rgba(0, 0, 0, .35); pointer-events: none; z-index: 1; }
+.cam-inset::after { content: attr(data-label); position: absolute; left: 0; top: 0; padding: 2px 7px; font: 11px var(--mono); color: #111; background: #fff; border-bottom-right-radius: 3px; }
 .ed-hint { margin: 0; font-size: 13px; color: var(--muted); }
 .ed-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
 .editor > .status { margin: 0; font-size: 13.5px; }

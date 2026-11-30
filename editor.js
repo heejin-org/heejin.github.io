@@ -1,79 +1,22 @@
 // video-to-3d — the scene editor. An ES module, imported by script.js the first
 // time "Edit" is opened. It takes over the point cloud in the viewer, selects
-// parts of it with the pointer, crops, deletes, recolours and cleans it, and
-// writes it out as a new .glb with the cameras (the motion route) still in it.
+// parts of it with the pointer, crops, deletes, recolours and cleans it, says
+// what its surfaces are made of, moves, adds and removes the cameras of the
+// motion route, turns the points into a triangle mesh, and writes the scene
+// out as a new .glb with the cameras (the motion route) still in it.
 
 import * as THREE from 'three';
+import { knownNormals, keepNormals } from './viewer.js';
+import { MATERIALS, buildGrid, around, linear16, gltfMaterial, packGlb, meshFromPoints, meshGlb, meshPly, meshStl } from './surface.js';
 
 const SEL = '_sel'; // as in viewer.js
+const MAT = '_mat';
 const UNDO_STEPS = 12;
 const UNDO_BYTES = 600 * 1024 * 1024;
-const KEYS = ['position', 'color', 'sel'];
+const KEYS = ['position', 'color', 'material', 'sel'];
+const GRAB = 14; // how near the pointer has to be to a camera to take hold of it, CSS pixels
 
-// ───────────────────────────── the points in space
-//
-// Points have no triangles to say which ones are neighbours, so space is cut
-// into cells about as wide as a handful of points: neighbours are the points
-// of a cell and of the cells around it.
-
-function buildGrid(position, coarse = 1) {
-  const n = position.length / 3;
-  // a few far-off points must not decide the size of the cells: they are counted into the outermost ones
-  const step = Math.max(1, Math.floor(n / 20000));
-  const lo = [0, 0, 0], hi = [0, 0, 0];
-  for (let a = 0; a < 3; a++) {
-    const values = [];
-    for (let i = 0; i < n; i += step) values.push(position[i * 3 + a]);
-    values.sort((x, y) => x - y);
-    const l = values[Math.floor((values.length - 1) * 0.005)], h = values[Math.ceil((values.length - 1) * 0.995)];
-    const pad = (h - l) * 0.05 + 1e-9;
-    lo[a] = l - pad;
-    hi[a] = h + pad;
-  }
-  const size = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
-  // the points lie on surfaces: about eight to a cell
-  let cell = Math.max(size / 400, size * Math.sqrt(8 / Math.max(n, 1)) * 1.2) * coarse;
-  let dims;
-  for (;;) {
-    dims = [0, 1, 2].map((a) => Math.max(1, Math.ceil((hi[a] - lo[a]) / cell)));
-    if (dims[0] * dims[1] * dims[2] <= 8e6) break;
-    cell *= 1.3;
-  }
-  const cells = dims[0] * dims[1] * dims[2];
-  const cellOf = new Int32Array(n);
-  const start = new Uint32Array(cells + 1);
-  for (let i = 0; i < n; i++) {
-    const x = Math.min(dims[0] - 1, Math.max(0, Math.floor((position[i * 3] - lo[0]) / cell)));
-    const y = Math.min(dims[1] - 1, Math.max(0, Math.floor((position[i * 3 + 1] - lo[1]) / cell)));
-    const z = Math.min(dims[2] - 1, Math.max(0, Math.floor((position[i * 3 + 2] - lo[2]) / cell)));
-    const c = (z * dims[1] + y) * dims[0] + x;
-    cellOf[i] = c;
-    start[c + 1]++;
-  }
-  for (let c = 0; c < cells; c++) start[c + 1] += start[c];
-  const fill = start.slice(0, cells);
-  const order = new Uint32Array(n);
-  for (let i = 0; i < n; i++) order[fill[cellOf[i]]++] = i;
-  return { dims, cellOf, start, order };
-}
-
-// calls fn(cell) for the cell and the 26 around it
-function around(grid, c, fn) {
-  const [dx, dy, dz] = grid.dims;
-  const x = c % dx, y = Math.floor(c / dx) % dy, z = Math.floor(c / (dx * dy));
-  for (let oz = -1; oz <= 1; oz++) {
-    const zz = z + oz;
-    if (zz < 0 || zz >= dz) continue;
-    for (let oy = -1; oy <= 1; oy++) {
-      const yy = y + oy;
-      if (yy < 0 || yy >= dy) continue;
-      for (let ox = -1; ox <= 1; ox++) {
-        const xx = x + ox;
-        if (xx >= 0 && xx < dx) fn((zz * dy + yy) * dx + xx);
-      }
-    }
-  }
-}
+const cloneCameras = (cameras) => cameras.map((c) => ({ ...c, matrix: Array.from(c.matrix) }));
 
 function nearestPoint(position, x, y, z) {
   let best = -1, bestD = Infinity;
@@ -117,59 +60,72 @@ function selectSimilar(data, grid, sel, seed, tolerance, value) {
   }
 }
 
-// sRGB 8 bit -> linear 16 bit, the way a .glb keeps COLOR_0
-function linear16() {
-  const lut = new Uint16Array(256);
-  for (let i = 0; i < 256; i++) {
-    const c = i / 255;
-    lut[i] = Math.round((c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)) * 65535);
-  }
-  return lut;
-}
-
 // The scene as a binary glTF 2.0 file, laid out like the server's: the points
 // as a POINTS primitive with COLOR_0 and, when there are cameras, each one as
 // a small coloured pyramid and as a glTF camera node "frame_000", ...
+// Points that are made of something go into a mesh of their own, "points_metal"
+// with the material "surface:metal", which is how the viewer knows them again.
 // Returns the parts of the file, for new Blob(parts, { type: 'model/gltf-binary' }).
 export function writeSceneGlb(data, cameras, { generator = 'video-to-3d editor' } = {}) {
-  const p = data.position, n = p.length / 3;
+  const p = data.position, n = p.length / 3, made = data.material;
   const lut = linear16();
-  const colors = new Uint16Array(n * 4);
-  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < n; i++) {
-    colors[i * 4] = lut[data.color[i * 3]];
-    colors[i * 4 + 1] = lut[data.color[i * 3 + 1]];
-    colors[i * 4 + 2] = lut[data.color[i * 3 + 2]];
-    colors[i * 4 + 3] = 65535;
-    for (let a = 0; a < 3; a++) {
-      const v = p[i * 3 + a];
-      if (v < min[a]) min[a] = v;
-      if (v > max[a]) max[a] = v;
-    }
-  }
-  const nc = cameras.length;
-  const arrays = [p, colors];
+  const counts = new Uint32Array(MATERIALS.length);
+  if (made) for (let i = 0; i < n; i++) counts[made[i]]++;
+  else counts[0] = n;
+  const arrays = [];
   const json = {
     asset: { version: '2.0', generator },
-    extensionsUsed: ['KHR_materials_unlit'],
     scene: 0,
-    scenes: [{ nodes: [0] }],
-    nodes: [{ mesh: 0, name: 'points' }],
-    meshes: [{ name: 'points', primitives: [{ attributes: { POSITION: 0, COLOR_0: 1 }, material: 0, mode: 0 }] }],
-    materials: [{ name: 'unlit', pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 1], metallicFactor: 0, roughnessFactor: 1 }, extensions: { KHR_materials_unlit: {} }, doubleSided: true }],
-    accessors: [
-      { bufferView: 0, componentType: 5126, count: n, type: 'VEC3', min: min.map(Math.fround), max: max.map(Math.fround) },
-      { bufferView: 1, componentType: 5123, normalized: true, count: n, type: 'VEC4' },
-    ],
+    scenes: [{ nodes: [] }],
+    nodes: [],
+    meshes: [],
+    materials: [gltfMaterial(0, true)],
+    accessors: [],
   };
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let m = 0; m < MATERIALS.length; m++) {
+    const count = counts[m];
+    if (!count) continue;
+    const position = count === n ? p : new Float32Array(count * 3);
+    const colors = new Uint16Array(count * 4);
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0, o = 0; i < n; i++) {
+      if (count !== n && made[i] !== m) continue;
+      colors[o * 4] = lut[data.color[i * 3]];
+      colors[o * 4 + 1] = lut[data.color[i * 3 + 1]];
+      colors[o * 4 + 2] = lut[data.color[i * 3 + 2]];
+      colors[o * 4 + 3] = 65535;
+      for (let a = 0; a < 3; a++) {
+        const v = p[i * 3 + a];
+        if (count !== n) position[o * 3 + a] = v;
+        if (v < lo[a]) lo[a] = v;
+        if (v > hi[a]) hi[a] = v;
+      }
+      o++;
+    }
+    for (let a = 0; a < 3; a++) {
+      min[a] = Math.min(min[a], lo[a]);
+      max[a] = Math.max(max[a], hi[a]);
+    }
+    const name = m === 0 ? 'points' : 'points_' + MATERIALS[m].id;
+    let material = 0;
+    if (m > 0) material = json.materials.push(gltfMaterial(m, true)) - 1;
+    json.accessors.push(
+      { bufferView: arrays.length, componentType: 5126, count, type: 'VEC3', min: lo.map(Math.fround), max: hi.map(Math.fround) },
+      { bufferView: arrays.length + 1, componentType: 5123, normalized: true, count, type: 'VEC4' }
+    );
+    arrays.push(position, colors);
+    json.meshes.push({ name, primitives: [{ attributes: { POSITION: json.accessors.length - 2, COLOR_0: json.accessors.length - 1 }, material, mode: 0 }] });
+    json.scenes[0].nodes.push(json.nodes.push({ mesh: json.meshes.length - 1, name }) - 1);
+  }
+  const nc = cameras.length;
+  let indexView = -1;
   if (nc) {
     const reach = 0.04 * Math.max(Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) * 0.5, 1e-6);
     const pos = new Float32Array(nc * 15), col = new Uint16Array(nc * 20), idx = new Uint32Array(nc * 12);
     const cmin = [Infinity, Infinity, Infinity], cmax = [-Infinity, -Infinity, -Infinity];
     const v = new THREE.Vector3(), m = new THREE.Matrix4(), colour = new THREE.Color();
     json.cameras = [];
-    json.nodes.push({ mesh: 1, name: 'cameras' });
-    json.scenes[0].nodes.push(1);
     for (let c = 0; c < nc; c++) {
       const camera = cameras[c];
       m.fromArray(camera.matrix);
@@ -186,30 +142,22 @@ export function writeSceneGlb(data, cameras, { generator = 'video-to-3d editor' 
       }
       for (let f = 0; f < 4; f++) idx.set([c * 5, c * 5 + 1 + ((f + 1) % 4), c * 5 + 1 + f], (c * 4 + f) * 3);
       json.cameras.push({ type: 'perspective', perspective: { yfov: Math.max(camera.yfov, 1e-3), aspectRatio: camera.aspect, znear: Math.max(reach * 0.05, 1e-6) } });
-      json.nodes.push({ name: 'frame_' + String(c).padStart(3, '0'), camera: c, matrix: Array.from(camera.matrix) });
-      json.scenes[0].nodes.push(2 + c);
     }
-    json.meshes.push({ name: 'cameras', primitives: [{ attributes: { POSITION: 2, COLOR_0: 3 }, indices: 4, material: 0, mode: 4 }] });
+    const first = json.accessors.length;
     json.accessors.push(
-      { bufferView: 2, componentType: 5126, count: nc * 5, type: 'VEC3', min: cmin.map(Math.fround), max: cmax.map(Math.fround) },
-      { bufferView: 3, componentType: 5123, normalized: true, count: nc * 5, type: 'VEC4' },
-      { bufferView: 4, componentType: 5125, count: nc * 12, type: 'SCALAR' }
+      { bufferView: arrays.length, componentType: 5126, count: nc * 5, type: 'VEC3', min: cmin.map(Math.fround), max: cmax.map(Math.fround) },
+      { bufferView: arrays.length + 1, componentType: 5123, normalized: true, count: nc * 5, type: 'VEC4' },
+      { bufferView: arrays.length + 2, componentType: 5125, count: nc * 12, type: 'SCALAR' }
     );
+    indexView = arrays.length + 2;
     arrays.push(pos, col, idx);
+    json.meshes.push({ name: 'cameras', primitives: [{ attributes: { POSITION: first, COLOR_0: first + 1 }, indices: first + 2, material: 0, mode: 4 }] });
+    json.scenes[0].nodes.push(json.nodes.push({ mesh: json.meshes.length - 1, name: 'cameras' }) - 1);
+    for (let c = 0; c < nc; c++) {
+      json.scenes[0].nodes.push(json.nodes.push({ name: 'frame_' + String(c).padStart(3, '0'), camera: c, matrix: Array.from(cameras[c].matrix) }) - 1);
+    }
   }
-  json.bufferViews = [];
-  let length = 0;
-  arrays.forEach((a, i) => {
-    json.bufferViews.push({ buffer: 0, byteOffset: length, byteLength: a.byteLength, target: i === 4 ? 34963 : 34962 });
-    length += a.byteLength; // every array is a multiple of 4 bytes long
-  });
-  json.buffers = [{ byteLength: length }];
-  let text = JSON.stringify(json);
-  while (text.length % 4) text += ' ';
-  const jsonBytes = new TextEncoder().encode(text);
-  const header = new Uint32Array([0x46546c67, 2, 12 + 8 + jsonBytes.length + 8 + length, jsonBytes.length, 0x4e4f534a]);
-  const binHeader = new Uint32Array([length, 0x004e4942]);
-  return [header, jsonBytes, binHeader, ...arrays];
+  return packGlb(json, arrays, (i) => i === indexView);
 }
 
 // ───────────────────────────── the editor
@@ -235,6 +183,10 @@ export class Editor {
     this.pickTarget = null;
     this.pickStale = true;
     this.stroke = null;
+    this.mesh = null; // the scene as triangles, once it was asked for
+    this.angles = null; // the camera as it was when the angle sliders stood at zero
+    this.angleEpoch = 0; // counts up whenever those sliders have to go back to zero
+    this.adjusting = false;
 
     this.ring = document.createElement('div');
     this.ring.className = 'ed-ring';
@@ -255,7 +207,8 @@ export class Editor {
       pointercancel: (e) => this.pointerUp(e),
       pointerleave: () => (this.ring.hidden = true),
     };
-    for (const [type, fn] of Object.entries(this.handlers)) this.canvas.addEventListener(type, fn);
+    // before the viewer's own handlers: taking hold of a camera must not turn the scene too
+    for (const [type, fn] of Object.entries(this.handlers)) this.canvas.addEventListener(type, fn, true);
   }
 
   // ───────────── the scene
@@ -266,8 +219,10 @@ export class Editor {
     if (!viewer.cloud || !viewer.data) return false;
     if (viewer.cloud === this.cloud) return true;
     this.cloud = viewer.cloud;
-    this.data = { position: viewer.data.position, color: viewer.data.color };
+    this.data = { position: viewer.data.position, color: viewer.data.color, material: viewer.data.material };
     this.sel = new Uint8Array(this.data.position.length / 3);
+    this.mesh = null;
+    this.dropAngles();
     this.selected = 0;
     this.grid = null;
     this.undoStack = [];
@@ -303,16 +258,27 @@ export class Editor {
   changed() {
     this.pickStale = true;
     this.viewer.dirty = true;
+    // the mesh was made of the points as they were
+    if (this.mesh) {
+      this.mesh = null;
+      this.viewer.hideMesh();
+    }
     this.report();
   }
 
   report() {
+    const camera = this.cameras[this.viewer.selected];
     this.onChange({
       points: this.count,
       selected: this.selected,
       canUndo: this.undoStack.length > 0,
       canRedo: this.redoStack.length > 0,
       dirty: this.dirty,
+      cameras: this.cameras.length,
+      camera: camera ? this.viewer.selected : -1,
+      fov: camera ? THREE.MathUtils.radToDeg(camera.yfov) : 0,
+      angleEpoch: this.angleEpoch,
+      mesh: this.mesh ? { vertices: this.mesh.position.length / 3, triangles: this.mesh.index.length / 3 } : null,
     });
   }
 
@@ -328,6 +294,11 @@ export class Editor {
   remember(keys, copy) {
     const entry = { bytes: 0 };
     for (const key of keys) {
+      if (key === 'cameras') {
+        entry.cameras = cloneCameras(this.cameras);
+        entry.camera = this.viewer.selected;
+        continue;
+      }
       const array = key === 'sel' ? this.sel : this.data[key];
       entry[key] = copy ? array.slice() : array;
       entry.bytes += array.byteLength;
@@ -350,8 +321,18 @@ export class Editor {
     const entry = from.pop();
     if (!entry) return;
     const back = { bytes: entry.bytes };
+    let points = false;
+    if (entry.cameras) {
+      back.cameras = this.viewer.cameras;
+      back.camera = this.viewer.selected;
+      this.viewer.cameras = entry.cameras;
+      this.viewer.selected = entry.camera;
+      this.dropAngles();
+      this.viewer.buildRoute();
+    }
     for (const key of KEYS) {
       if (!entry[key]) continue;
+      points = true;
       if (key === 'sel') {
         back.sel = this.sel;
         this.sel = entry.sel;
@@ -362,8 +343,10 @@ export class Editor {
     }
     to.push(back);
     this.dirty = true;
-    this.countSelected();
-    this.rebuild();
+    if (points) {
+      this.countSelected();
+      this.rebuild();
+    } else this.report();
   }
 
   undo() {
@@ -423,7 +406,10 @@ export class Editor {
   setTool(tool) {
     this.tool = tool;
     const controls = this.viewer.controls;
-    if (tool === 'orbit') {
+    controls.enabled = true;
+    this.canvas.style.cursor = '';
+    // with the camera tool a drag still turns the scene, unless it starts on a camera
+    if (tool === 'orbit' || tool === 'camera') {
       controls.mouseButtons = { ...this.orbitButtons };
       controls.touches = { ...this.orbitTouches };
     } else {
@@ -431,7 +417,7 @@ export class Editor {
       controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
       controls.touches = { ONE: null, TWO: THREE.TOUCH.DOLLY_ROTATE };
     }
-    this.stage.classList.toggle('selecting', tool !== 'orbit');
+    this.stage.classList.toggle('selecting', tool !== 'orbit' && tool !== 'camera');
     this.ring.hidden = true;
     this.box.hidden = true;
   }
@@ -457,6 +443,11 @@ export class Editor {
       const uniforms = viewer.material.uniforms;
       const route = viewer.route;
       const routeShown = route && route.visible;
+      const mesh = viewer.mesh;
+      if (mesh) {
+        mesh.visible = false;
+        viewer.cloud.visible = true;
+      }
       viewer.syncUniforms();
       // the target is smaller than the canvas: the points keep the share of the picture they have on screen
       uniforms.uScale.value *= h / (renderer.domElement.height || 1);
@@ -473,6 +464,10 @@ export class Editor {
       renderer.setClearColor(clear, alpha);
       uniforms.uPick.value = 0;
       if (route) route.visible = routeShown;
+      if (mesh) {
+        mesh.visible = true;
+        viewer.cloud.visible = false;
+      }
       this.pickStale = false;
       viewer.dirty = true;
     }
@@ -508,6 +503,19 @@ export class Editor {
     if (this.tool === 'orbit' || !this.active || e.button !== 0 || this.stroke) return;
     if (e.pointerType === 'touch' && !e.isPrimary) return;
     const at = this.local(e);
+    if (this.tool === 'camera') {
+      const hit = this.cameraAt(at);
+      if (hit < 0) return; // the viewer turns the scene
+      this.viewer.stopRoute();
+      this.viewer.controls.enabled = false;
+      this.viewer.controls.autoRotate = false;
+      this.selectCamera(hit);
+      this.stroke = { id: e.pointerId, start: at, last: at, camera: hit, moved: false };
+      this.canvas.setPointerCapture(e.pointerId);
+      e.preventDefault();
+      return;
+    }
+    if (this.mesh) return; // the points are not in sight
     const value = e.shiftKey ? 0 : 255; // Shift takes away
     this.viewer.stopRoute();
     this.viewer.controls.autoRotate = false;
@@ -538,8 +546,14 @@ export class Editor {
       this.ring.hidden = false;
     }
     const stroke = this.stroke;
+    if (this.tool === 'camera' && !stroke && this.active) this.canvas.style.cursor = this.cameraAt(at) >= 0 ? 'move' : '';
     if (!stroke || stroke.id !== e.pointerId) return;
-    if (this.tool === 'brush') {
+    if (stroke.camera !== undefined) {
+      if (!stroke.moved && Math.hypot(at.x - stroke.start.x, at.y - stroke.start.y) < 3) return;
+      if (!stroke.moved) this.remember(['cameras']);
+      stroke.moved = true;
+      this.dragCamera(stroke.camera, at);
+    } else if (this.tool === 'brush') {
       this.dab(stroke.last, at);
       stroke.last = at;
     } else if (this.tool === 'box') {
@@ -558,6 +572,12 @@ export class Editor {
     if (!stroke || stroke.id !== e.pointerId) return;
     this.stroke = null;
     this.box.hidden = true;
+    if (stroke.camera !== undefined) {
+      this.viewer.controls.enabled = true;
+      if (stroke.moved) this.dropAngles();
+      this.report();
+      return;
+    }
     if (this.tool === 'box' && e.type === 'pointerup') this.selectBox(stroke.start, stroke.last, stroke.value);
   }
 
@@ -624,13 +644,21 @@ export class Editor {
 
   // Keeps the points keep(i) says to, and the selection with them. Returns how many went.
   keepPoints(keep) {
-    const p = this.data.position, c = this.data.color, old = this.sel, n = old.length;
+    const p = this.data.position, c = this.data.color, made = this.data.material, old = this.sel, n = old.length;
     let kept = 0;
     for (let i = 0; i < n; i++) kept += keep(i) ? 1 : 0;
     if (kept === n || kept === 0) return n - kept;
-    const position = new Float32Array(kept * 3), color = new Uint8Array(kept * 3), sel = new Uint8Array(kept);
+    const position = new Float32Array(kept * 3), color = new Uint8Array(kept * 3), material = new Uint8Array(kept), sel = new Uint8Array(kept);
+    // the surface the remaining points lie on is still the one that was worked out with their neighbours
+    const facing = knownNormals(p), normals = facing ? new Int8Array(kept * 3) : null;
     for (let i = 0, o = 0; i < n; i++) {
       if (!keep(i)) continue;
+      material[o] = made[i];
+      if (facing) {
+        normals[o * 3] = facing[i * 3];
+        normals[o * 3 + 1] = facing[i * 3 + 1];
+        normals[o * 3 + 2] = facing[i * 3 + 2];
+      }
       position[o * 3] = p[i * 3];
       position[o * 3 + 1] = p[i * 3 + 1];
       position[o * 3 + 2] = p[i * 3 + 2];
@@ -639,7 +667,8 @@ export class Editor {
       color[o * 3 + 2] = c[i * 3 + 2];
       sel[o++] = old[i];
     }
-    this.data = { position, color };
+    this.data = { position, color, material };
+    if (normals) keepNormals(position, normals);
     this.sel = sel;
     return n - kept;
   }
@@ -749,6 +778,263 @@ export class Editor {
     return `Thinned out: ${removed.toLocaleString()} points removed.`;
   }
 
+  // ───────────── what the surface is made of
+
+  // m: a number into MATERIALS; 0 gives the points back the colours they were filmed with
+  applyMaterial(m) {
+    const material = MATERIALS[m];
+    if (!material) return 'No such material.';
+    this.remember(['material'], true);
+    const made = this.data.material, scope = this.scope;
+    for (let i = 0, n = this.count; i < n; i++) if (!scope || scope[i]) made[i] = m;
+    if (m) this.viewer.needNormals();
+    this.refresh(MAT);
+    const what = this.selected ? 'The selection' : 'The whole scene';
+    return m ? `${what} is now ${material.label.toLowerCase()}.` : `${what} is as filmed again.`;
+  }
+
+  // ───────────── the motion route and its cameras
+
+  get cameras() {
+    return this.viewer.cameras;
+  }
+
+  // the angle sliders start over from the camera as it now stands
+  dropAngles() {
+    this.angles = null;
+    this.adjusting = false;
+    this.angleEpoch++;
+  }
+
+  // the cameras were changed: drawn anew, with camera `select` held
+  routeChanged(select = this.viewer.selected) {
+    this.viewer.selected = Math.min(select, this.cameras.length - 1);
+    this.viewer.buildRoute();
+    this.dirty = true;
+    this.report();
+  }
+
+  selectCamera(i) {
+    if (i === this.viewer.selected) return;
+    this.viewer.selected = i >= 0 && i < this.cameras.length ? i : -1;
+    this.dropAngles();
+    this.viewer.buildRoute();
+    this.report();
+  }
+
+  // to the next camera along the route (step 1) or the one before (-1)
+  stepCamera(step) {
+    const n = this.cameras.length;
+    if (!n) return 'The route has no cameras. Add one: it takes the place the view is seen from.';
+    const now = this.viewer.selected;
+    this.selectCamera(now < 0 ? (step > 0 ? 0 : n - 1) : (now + step + n) % n);
+    return `Camera ${this.viewer.selected + 1} of ${n}.`;
+  }
+
+  // the camera whose place is drawn under a spot on the canvas (CSS pixels), or -1
+  cameraAt(at) {
+    const viewer = this.viewer, poses = viewer.poses || [];
+    if (!viewer.route || !viewer.route.visible) return -1;
+    const w = this.canvas.clientWidth || 1, h = this.canvas.clientHeight || 1;
+    const v = new THREE.Vector3();
+    let best = -1, bestD = GRAB;
+    viewer.camera.updateMatrixWorld();
+    for (let i = 0; i < poses.length; i++) {
+      v.copy(poses[i].position).project(viewer.camera);
+      if (v.z < -1 || v.z > 1) continue;
+      const d = Math.hypot(((v.x + 1) / 2) * w - at.x, ((1 - v.y) / 2) * h - at.y);
+      // of two as near, the one that is held
+      if (d < bestD || (d < GRAB && i === viewer.selected)) {
+        best = i;
+        bestD = i === viewer.selected ? -1 : d;
+      }
+    }
+    return best;
+  }
+
+  // Moves a camera to where the pointer is, at the distance from the eye it already has.
+  dragCamera(i, at) {
+    const viewer = this.viewer, camera = this.cameras[i];
+    const w = this.canvas.clientWidth || 1, h = this.canvas.clientHeight || 1;
+    const v = new THREE.Vector3(camera.matrix[12], camera.matrix[13], camera.matrix[14]).applyMatrix4(viewer.model.matrixWorld).project(viewer.camera);
+    v.set((at.x / w) * 2 - 1, 1 - (at.y / h) * 2, v.z).unproject(viewer.camera).applyMatrix4(new THREE.Matrix4().copy(viewer.model.matrixWorld).invert());
+    camera.matrix[12] = v.x;
+    camera.matrix[13] = v.y;
+    camera.matrix[14] = v.z;
+    this.routeChanged();
+  }
+
+  // A new camera where the view is seen from, after the one that is held (or at the end).
+  addCamera() {
+    if (this.viewer.flight) this.viewer.stopRoute();
+    this.remember(['cameras']);
+    const at = this.viewer.selected >= 0 ? this.viewer.selected + 1 : this.cameras.length;
+    this.cameras.splice(at, 0, this.viewer.viewCamera());
+    this.dropAngles();
+    this.routeChanged(at);
+    const n = this.cameras.length;
+    return n === 1 ? 'Camera 1 placed. Move the view to the next place and add another: two make a route.' : `Camera ${at + 1} of ${n} placed where the view is.`;
+  }
+
+  deleteCamera() {
+    const i = this.viewer.selected;
+    if (i < 0) return 'Pick a camera first: click one in the scene, or step through them.';
+    this.remember(['cameras']);
+    this.cameras.splice(i, 1);
+    this.dropAngles();
+    this.routeChanged(Math.min(i, this.cameras.length - 1));
+    return `Camera deleted: ${this.cameras.length} left.`;
+  }
+
+  // the held camera goes to where the view is seen from, and looks where the view looks
+  cameraFromView() {
+    const camera = this.cameras[this.viewer.selected];
+    if (!camera) return 'Pick a camera first.';
+    this.remember(['cameras']);
+    camera.matrix = this.viewer.viewCamera().matrix;
+    this.dropAngles();
+    this.routeChanged();
+    return `Camera ${this.viewer.selected + 1} now stands where the view is.`;
+  }
+
+  lookThrough() {
+    if (this.viewer.selected < 0) return 'Pick a camera first.';
+    this.viewer.controls.autoRotate = false;
+    this.viewer.lookThrough(this.viewer.selected);
+    return `Looking through camera ${this.viewer.selected + 1}. Turn the view, then "Set from view" to keep the new angle.`;
+  }
+
+  // The angle sliders. pan, tilt, roll: degrees from where the camera pointed
+  // when the sliders stood at zero; fov: its field of view, degrees.
+  adjustCamera({ pan = 0, tilt = 0, roll = 0, fov }) {
+    const i = this.viewer.selected, camera = this.cameras[i];
+    if (!camera) return;
+    if (!this.adjusting) {
+      this.remember(['cameras']);
+      this.adjusting = true;
+    }
+    const m = new THREE.Matrix4().fromArray(camera.matrix);
+    const position = new THREE.Vector3(), quaternion = new THREE.Quaternion(), scale = new THREE.Vector3();
+    m.decompose(position, quaternion, scale);
+    if (!this.angles) this.angles = { quaternion: quaternion.clone() };
+    const rad = THREE.MathUtils.degToRad;
+    // to the right, upwards, clockwise - as seen through the camera
+    quaternion.copy(this.angles.quaternion).multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(rad(tilt), rad(-pan), rad(-roll), 'YXZ')));
+    camera.matrix = m.compose(position, quaternion, scale.set(1, 1, 1)).toArray();
+    if (fov) camera.yfov = rad(Math.min(150, Math.max(5, fov)));
+    this.viewer.buildRoute();
+    this.dirty = true;
+  }
+
+  // a slider was let go: the next move of one is a new step to undo
+  endAdjust() {
+    this.adjusting = false;
+    this.report();
+  }
+
+  removeRoute() {
+    if (!this.cameras.length) return 'There is no route to remove.';
+    this.remember(['cameras']);
+    this.viewer.cameras = [];
+    this.dropAngles();
+    this.routeChanged(-1);
+    return 'Route removed.';
+  }
+
+  reverseRoute() {
+    if (this.cameras.length < 2) return 'A route needs two cameras.';
+    this.remember(['cameras']);
+    const held = this.viewer.selected;
+    this.cameras.reverse();
+    this.dropAngles();
+    this.routeChanged(held < 0 ? -1 : this.cameras.length - 1 - held);
+    return 'The route now runs the other way.';
+  }
+
+  // Evens out the shake: every camera but the first and last moves and turns halfway to the middle of its two neighbours.
+  smoothRoute() {
+    const n = this.cameras.length;
+    if (n < 3) return 'A route needs three cameras to be smoothed.';
+    this.remember(['cameras']);
+    const one = new THREE.Vector3(1, 1, 1), s = new THREE.Vector3();
+    const poses = this.cameras.map((camera) => {
+      const position = new THREE.Vector3(), quaternion = new THREE.Quaternion();
+      new THREE.Matrix4().fromArray(camera.matrix).decompose(position, quaternion, s);
+      return { position, quaternion };
+    });
+    for (let i = 1; i < n - 1; i++) {
+      const position = poses[i - 1].position.clone().add(poses[i + 1].position).multiplyScalar(0.25).addScaledVector(poses[i].position, 0.5);
+      const quaternion = poses[i].quaternion.clone().slerp(poses[i - 1].quaternion.clone().slerp(poses[i + 1].quaternion, 0.5), 0.5);
+      this.cameras[i].matrix = new THREE.Matrix4().compose(position, quaternion, one).toArray();
+    }
+    this.dropAngles();
+    this.routeChanged();
+    return 'Route smoothed. Press again for more.';
+  }
+
+  // A new route: a full circle about the point the view turns on, at the
+  // distance and height the view is seen from, every camera looking at that point.
+  circleRoute(count = 24) {
+    const viewer = this.viewer;
+    if (viewer.flight) viewer.stopRoute();
+    this.remember(['cameras']);
+    const target = viewer.controls.target.clone();
+    const offset = viewer.camera.position.clone().sub(target);
+    const like = this.cameras[0];
+    const yfov = like ? like.yfov : THREE.MathUtils.degToRad(viewer.camera.fov), aspect = like ? like.aspect : 16 / 9;
+    const toFile = new THREE.Matrix4().copy(viewer.model.matrixWorld).invert();
+    const eye = new THREE.Object3D(), up = viewer.camera.up;
+    const position = new THREE.Vector3(), quaternion = new THREE.Quaternion(), scale = new THREE.Vector3();
+    const cameras = [];
+    for (let k = 0; k < count; k++) {
+      eye.position.copy(offset).applyAxisAngle(up, (k / count) * Math.PI * 2).add(target);
+      eye.up.copy(up);
+      eye.lookAt(target); // an Object3D looks along +z: turned about, it is a camera
+      eye.rotateY(Math.PI);
+      eye.updateMatrix();
+      new THREE.Matrix4().multiplyMatrices(toFile, eye.matrix).decompose(position, quaternion, scale);
+      cameras.push({ name: '', matrix: new THREE.Matrix4().compose(position, quaternion, scale.set(1, 1, 1)).toArray(), yfov, aspect });
+    }
+    cameras.push({ ...cameras[0], matrix: cameras[0].matrix.slice() }); // and round to where it began
+    viewer.cameras = cameras;
+    this.dropAngles();
+    this.routeChanged(-1);
+    // the view stood on the circle: a step back and up, and all of it is in sight
+    viewer.controls.autoRotate = false;
+    viewer.camera.position.copy(target).addScaledVector(offset, 1.45).addScaledVector(up, offset.length() * 0.55);
+    viewer.controls.update();
+    viewer.dirty = true;
+    return `A new route: a circle of ${count} cameras about what the view looks at. Play route flies it.`;
+  }
+
+  // ───────────── the scene as a 3D asset: a triangle mesh
+
+  // detail: 0.5 coarse, 1 as fine as the points allow
+  buildMesh(detail) {
+    const mesh = meshFromPoints(this.data, { detail });
+    if (!mesh.index.length) return 'The points are too few or too far apart to make a surface of.';
+    this.mesh = mesh;
+    this.viewer.showMesh(mesh);
+    this.pickStale = true;
+    this.report();
+    return `A mesh of ${(mesh.index.length / 3).toLocaleString()} triangles on ${(mesh.position.length / 3).toLocaleString()} vertices. Download it below, or go back to the points.`;
+  }
+
+  dropMesh() {
+    this.mesh = null;
+    this.viewer.hideMesh();
+    this.pickStale = true;
+    this.report();
+  }
+
+  // format: glb | ply | stl
+  meshBlob(format) {
+    if (!this.mesh) return null;
+    if (format === 'ply') return new Blob(meshPly(this.mesh), { type: 'application/octet-stream' });
+    if (format === 'stl') return new Blob(meshStl(this.mesh), { type: 'model/stl' });
+    return new Blob(meshGlb(this.mesh), { type: 'model/gltf-binary' });
+  }
+
   // ───────────── saving
 
   // The edited scene as a .glb file, the cameras still in it.
@@ -757,7 +1043,7 @@ export class Editor {
   }
 
   dispose() {
-    for (const [type, fn] of Object.entries(this.handlers)) this.canvas.removeEventListener(type, fn);
+    for (const [type, fn] of Object.entries(this.handlers)) this.canvas.removeEventListener(type, fn, true);
     this.viewer.controls.removeEventListener('change', this.onCamera);
     this.setTool('orbit');
     this.ring.remove();

@@ -9,8 +9,21 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/three/OrbitControls.js';
 import { GLTFLoader } from './vendor/three/GLTFLoader.js';
+import { MATERIALS, materialOf, estimateNormals } from './surface.js';
 
 const SEL = '_sel';
+const MAT = '_mat'; // what each point is made of: a number into MATERIALS
+
+// Which way the surface faces at each point, worked out once for an array of
+// positions and kept for as long as that array lives.
+const NORMALS = new WeakMap();
+export function normalsOf(position) {
+  let normals = NORMALS.get(position);
+  if (!normals) NORMALS.set(position, (normals = estimateNormals(position)));
+  return normals;
+}
+export const knownNormals = (position) => NORMALS.get(position) || null;
+export const keepNormals = (position, normals) => NORMALS.set(position, normals);
 
 // linear 16 bit -> sRGB 8 bit, the way a point's colour is kept here
 let LUT16 = null;
@@ -37,6 +50,7 @@ function gatherPoints(root, skip) {
   for (const part of parts) total += part.geometry.getAttribute('position').count;
   const position = new Float32Array(total * 3);
   const color = new Uint8Array(total * 3);
+  const made = new Uint8Array(total);
   const lut = lut16();
   const v = new THREE.Vector3();
   let base = 0;
@@ -52,6 +66,9 @@ function gatherPoints(root, skip) {
       for (let i = 0; i < count; i++) v.fromBufferAttribute(pos, i).applyMatrix4(part.matrixWorld).toArray(position, (base + i) * 3);
     }
     const material = Array.isArray(part.material) ? part.material[0] : part.material;
+    // a scene saved by the editor says what its parts are made of
+    const surface = materialOf(material && material.name) || materialOf(part.name);
+    if (surface) made.fill(surface, base, base + count);
     const tint = material && material.color ? material.color : new THREE.Color(1, 1, 1);
     const white = tint.r === 1 && tint.g === 1 && tint.b === 1;
     if (col && white && col.normalized && col.array instanceof Uint16Array && !col.isInterleavedBufferAttribute) {
@@ -80,11 +97,12 @@ function gatherPoints(root, skip) {
     }
     base += count;
   }
-  return { position, color };
+  return { position, color, material: made };
 }
 
 // buffer: the bytes of the file; format: glb | ply.
 // -> { position: Float32Array, color: Uint8Array (sRGB, 3 per point),
+//      material: Uint8Array (a number into MATERIALS per point),
 //      cameras: [{ matrix: number[16] (column-major, camera-to-world), yfov (radians), aspect }] }
 export async function parseScene(buffer, format) {
   if (format === 'ply') {
@@ -119,6 +137,8 @@ export async function parseScene(buffer, format) {
 
 // The cloud's material: round points of a size given in the scene's own
 // units, the picture's colours as they are, the selection drawn over them.
+// A point made of something (plastic, metal, glass, ...) is lit instead: by a
+// lamp beside the eye and by a plain sky, on the surface its neighbours form.
 function cloudMaterial() {
   return new THREE.ShaderMaterial({
     uniforms: {
@@ -130,20 +150,58 @@ function cloudMaterial() {
       uNear: { value: 0 },
       uFar: { value: 1 },
       uPick: { value: 0 }, // 1 = write where the point is instead of its colour
+      uMat: { value: MATERIALS.map((m) => new THREE.Vector4(m.metal, m.rough, m.glass, m.coat)) },
     },
     vertexShader: `
       attribute vec3 color;
       attribute float ${SEL};
+      attribute float ${MAT};
       uniform float uSize, uScale, uMinPx, uMaxPx, uClay, uNear, uFar, uPick;
+      uniform vec4 uMat[${MATERIALS.length}];
       varying vec3 vColor;
       varying vec3 vAt;
+      varying float vAlpha;
+      // what is seen in direction d (up is up on the screen): floor, sky and a bright window; r blurs it
+      vec3 env(vec3 d, float r) {
+        vec3 sky = mix(vec3(0.5, 0.58, 0.72), vec3(1.2, 1.22, 1.25), smoothstep(0.0, 0.9, d.y));
+        vec3 ground = mix(vec3(0.24, 0.22, 0.2), vec3(0.03, 0.03, 0.04), smoothstep(0.0, 0.8, -d.y));
+        float w = mix(0.04, 0.7, r);
+        vec3 c = mix(ground, sky, smoothstep(-w, w, d.y));
+        float window = smoothstep(0.45, 0.6, d.y) * (1.0 - smoothstep(0.82, 0.92, d.y)) * (1.0 - smoothstep(0.25, 0.4, abs(d.x + 0.2)));
+        c += vec3(1.5) * window * (1.0 - r) * (1.0 - r);
+        return mix(c, vec3(0.56), r * r * 0.6);
+      }
       void main() {
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
         gl_Position = projectionMatrix * mv;
         float depth = max(-mv.z, 1e-6);
         gl_PointSize = clamp(uSize * uScale / depth, uMinPx, uMaxPx);
         float shade = 1.0 - clamp((depth - uNear) / max(uFar - uNear, 1e-6), 0.0, 1.0);
-        vec3 c = mix(color, vec3(0.16 + 0.78 * shade * shade), uClay);
+        vec3 c = color;
+        vAlpha = 1.0;
+        int made = int(${MAT} + 0.5);
+        if (made > 0 && uClay < 0.5 && dot(normal, normal) > 0.0) {
+          vec4 k = uMat[made]; // metal, rough, glass, coat
+          vec3 N = normalize(normalMatrix * normal);
+          vec3 V = normalize(-mv.xyz);
+          if (dot(N, V) < 0.0) N = -N; // the side that is looked at
+          vec3 L = normalize(vec3(0.4, 0.75, 0.55));
+          vec3 base = pow(color, vec3(2.2));
+          float nl = max(dot(N, L), 0.0), nv = max(dot(N, V), 0.0);
+          float a = max(k.y * k.y, 0.02);
+          float shine = 2.0 / (a * a) - 2.0;
+          float glint = min(pow(max(dot(N, normalize(L + V)), 0.0), shine) * (shine + 8.0) / 25.0, 5.0) * nl;
+          vec3 f0 = mix(vec3(0.04 + 0.05 * k.w), base, k.x);
+          float grazing = pow(1.0 - nv, 5.0);
+          vec3 F = f0 + (max(vec3(1.0 - k.y), f0) - f0) * grazing;
+          vec3 mirrored = env(reflect(-V, N), k.y);
+          vec3 lit = base * (1.0 - k.x) * (env(N, 1.0) * 0.8 + nl * 0.85) + F * (mirrored + glint);
+          // glass: little of its own colour, the reflections, and the scene behind showing through
+          lit = mix(lit, base * 0.35 + F * (mirrored + glint) * 1.6, k.z);
+          vAlpha = mix(1.0, clamp(0.22 + grazing * 0.7 + glint * 0.4, 0.0, 1.0), k.z);
+          c = pow(clamp(lit, 0.0, 1.0), vec3(1.0 / 2.2));
+        }
+        c = mix(c, vec3(0.16 + 0.78 * shade * shade), uClay);
         vColor = mix(c, vec3(1.0, 0.42, 0.08), ${SEL} * 0.72);
         vAt = position;
       }`,
@@ -151,12 +209,29 @@ function cloudMaterial() {
       uniform float uPick;
       varying vec3 vColor;
       varying vec3 vAt;
+      varying float vAlpha;
       void main() {
         vec2 d = gl_PointCoord - 0.5;
         if (dot(d, d) > 0.25) discard;
-        gl_FragColor = uPick > 0.5 ? vec4(vAt, 1.0) : vec4(vColor, 1.0);
+        if (uPick > 0.5) {
+          gl_FragColor = vec4(vAt, 1.0);
+          return;
+        }
+        // see-through, as a sieve: of the pixels of such a point only some are drawn
+        if (vAlpha < 0.999 && fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) > vAlpha) discard;
+        gl_FragColor = vec4(vColor, 1.0);
       }`,
   });
+}
+
+// The route is not drawn right in front of the eye: a view that stands on it
+// (through one of its cameras, or where a camera was just placed) would see
+// little else.
+function clearOfEye(material) {
+  material.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\n  if (1.0 / gl_FragCoord.w < 0.18) discard;');
+  };
+  return material;
 }
 
 const routeColor = (t) => new THREE.Color().setHSL(0.8 * t, 0.95, 0.56);
@@ -166,10 +241,13 @@ export class Viewer {
     this.container = container;
     this.model = null; // the group holding the cloud, scaled and centred for the view
     this.cloud = null; // THREE.Points
-    this.data = null; // { position, color }: the arrays the cloud draws
+    this.data = null; // { position, color, material }: the arrays the cloud draws
     this.cameras = []; // the frames' cameras, in the file's coordinates
     this.route = null; // what draws them
     this.routeOn = true;
+    this.selected = -1; // the camera the editor holds, drawn in white
+    this.insetOn = false; // draw what that camera sees in a corner
+    this.mesh = null; // the scene as a triangle mesh, shown in place of the points
     this.clay = false;
     this.sizeFactor = 1;
     this.pointSize = 0.01; // in the scene's own units, set with the points
@@ -197,6 +275,18 @@ export class Viewer {
 
     this.material = cloudMaterial();
 
+    // for the mesh: a lamp that goes with the eye
+    this.lamp = new THREE.DirectionalLight(0xffffff, 1.5);
+    this.lamp.position.set(0.5, 1, 0.8);
+    this.lamp.target.position.set(0, 0, -1);
+    this.camera.add(this.lamp, this.lamp.target);
+    this.scene.add(this.camera);
+    this.eye = new THREE.PerspectiveCamera(); // the selected camera, for the picture in the corner
+    this.inset = document.createElement('div');
+    this.inset.className = 'cam-inset';
+    this.inset.hidden = true;
+    container.append(this.inset);
+
     this.resizer = new ResizeObserver(() => this.resize());
     this.resizer.observe(container);
     this.resize();
@@ -210,6 +300,7 @@ export class Viewer {
         this.dirty = false;
         this.syncUniforms();
         renderer.render(this.scene, this.camera);
+        this.drawInset();
       }
     };
     this.frame = requestAnimationFrame(tick);
@@ -241,6 +332,9 @@ export class Viewer {
   clear() {
     this.stopRoute();
     this.clearRoute();
+    this.hideMesh();
+    this.selected = -1;
+    this.inset.hidden = true;
     if (this.model) {
       this.scene.remove(this.model);
       if (this.cloud) this.cloud.geometry.dispose();
@@ -291,7 +385,7 @@ export class Viewer {
     this.model = pivot;
     this.scene.add(pivot);
     pivot.updateMatrixWorld(true);
-    this.setPoints({ position: parsed.position, color: parsed.color });
+    this.setPoints({ position: parsed.position, color: parsed.color, material: parsed.material });
 
     this.buildRoute();
     this.resetView();
@@ -305,11 +399,102 @@ export class Viewer {
     g.setAttribute('position', new THREE.BufferAttribute(data.position, 3));
     g.setAttribute('color', new THREE.BufferAttribute(data.color, 3, true));
     g.setAttribute(SEL, new THREE.BufferAttribute(sel || new Uint8Array(n), 1, true));
+    if (!data.material) data.material = new Uint8Array(n);
+    g.setAttribute(MAT, new THREE.BufferAttribute(data.material, 1));
     this.cloud.geometry.dispose();
     this.cloud.geometry = g;
     this.data = data;
+    if (data.material.some((m) => m !== 0)) this.needNormals();
     // wide enough to close the gaps between neighbours, for a scene about 2 units across
     this.pointSize = Math.min(0.03, Math.max(0.003, 3.2 / Math.sqrt(Math.max(n, 1)))) / this.model.scale.x;
+    this.dirty = true;
+  }
+
+  // A point that is made of something is lit, and for that the direction its
+  // surface faces has to be known: worked out the first time it is needed.
+  needNormals() {
+    const g = this.cloud.geometry;
+    if (g.getAttribute('normal')) return;
+    g.setAttribute('normal', new THREE.BufferAttribute(normalsOf(this.data.position), 3, true));
+    this.dirty = true;
+  }
+
+  // ───────────── the scene as a mesh
+
+  environment() {
+    if (this.env) return this.env;
+    // the sky the cloud's shader describes, as a picture all around
+    const sky = new THREE.Mesh(
+      new THREE.SphereGeometry(10, 48, 24),
+      new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        vertexShader: 'varying vec3 vD; void main() { vD = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+        fragmentShader: `
+          varying vec3 vD;
+          void main() {
+            vec3 d = normalize(vD);
+            vec3 sky = mix(vec3(0.5, 0.58, 0.72), vec3(1.2, 1.22, 1.25), smoothstep(0.0, 0.9, d.y));
+            vec3 ground = mix(vec3(0.24, 0.22, 0.2), vec3(0.03, 0.03, 0.04), smoothstep(0.0, 0.8, -d.y));
+            vec3 c = mix(ground, sky, smoothstep(-0.04, 0.04, d.y));
+            c += vec3(4.0) * smoothstep(0.45, 0.6, d.y) * (1.0 - smoothstep(0.82, 0.92, d.y)) * (1.0 - smoothstep(0.25, 0.4, abs(d.x + 0.2)));
+            gl_FragColor = vec4(c, 1.0);
+          }`,
+      })
+    );
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.env = pmrem.fromScene(new THREE.Scene().add(sky), 0.02).texture;
+    pmrem.dispose();
+    sky.geometry.dispose();
+    sky.material.dispose();
+    return this.env;
+  }
+
+  // mesh: what meshFromPoints() of surface.js returns. Shown in place of the points.
+  showMesh(mesh) {
+    this.hideMesh();
+    if (!this.model) return;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(mesh.position, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(mesh.normal, 3));
+    // three.js wants the colours of vertices linear
+    const linear = new Float32Array(mesh.color.length);
+    for (let i = 0; i < linear.length; i++) {
+      const c = mesh.color[i] / 255;
+      linear[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(linear, 3));
+    g.setIndex(new THREE.BufferAttribute(mesh.index, 1));
+    const materials = mesh.groups.map((group, k) => {
+      g.addGroup(group.start, group.count, k);
+      const m = MATERIALS[group.material];
+      if (group.material === 0) return new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide });
+      return new THREE.MeshPhysicalMaterial({
+        vertexColors: true,
+        side: THREE.DoubleSide,
+        metalness: m.metal,
+        roughness: m.rough,
+        clearcoat: m.coat,
+        clearcoatRoughness: 0.06,
+        transparent: m.glass > 0,
+        opacity: m.glass > 0 ? 1 - m.glass * 0.7 : 1,
+        envMap: this.environment(),
+        envMapIntensity: 1,
+      });
+    });
+    this.mesh = new THREE.Mesh(g, materials);
+    this.mesh.frustumCulled = false;
+    this.model.add(this.mesh);
+    this.cloud.visible = false;
+    this.dirty = true;
+  }
+
+  hideMesh() {
+    if (!this.mesh) return;
+    this.mesh.removeFromParent();
+    this.mesh.geometry.dispose();
+    for (const material of this.mesh.material) material.dispose();
+    this.mesh = null;
+    if (this.cloud) this.cloud.visible = true;
     this.dirty = true;
   }
 
@@ -340,7 +525,13 @@ export class Viewer {
   buildRoute() {
     this.clearRoute();
     const count = this.cameras.length;
-    if (!count) return;
+    this.poses = [];
+    this.curve = null;
+    if (this.selected >= count) this.selected = -1;
+    if (!count) {
+      this.dirty = true;
+      return;
+    }
     const group = new THREE.Group();
     const poses = this.cameras.map((camera) => this.place(camera));
     this.poses = poses;
@@ -360,9 +551,9 @@ export class Viewer {
       const colors = new Float32Array(uv.count * 3);
       for (let i = 0; i < uv.count; i++) routeColor(uv.getX(i)).toArray(colors, i * 3);
       tube.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-      group.add(new THREE.Mesh(tube, new THREE.MeshBasicMaterial({ vertexColors: true })));
+      group.add(new THREE.Mesh(tube, clearOfEye(new THREE.MeshBasicMaterial({ vertexColors: true }))));
       // and faintly through whatever stands in front of it
-      const ghost = new THREE.Mesh(tube.clone(), new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.22, depthTest: false, depthWrite: false }));
+      const ghost = new THREE.Mesh(tube.clone(), clearOfEye(new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.22, depthTest: false, depthWrite: false })));
       ghost.renderOrder = 2;
       group.add(ghost);
     }
@@ -372,12 +563,15 @@ export class Viewer {
     const corner = new THREE.Vector3();
     for (let i = 0; i < count; i++) {
       const camera = this.cameras[i], pose = poses[i];
-      const ty = Math.tan(camera.yfov / 2) * reach, tx = ty * camera.aspect;
-      const points = [[0, 0, 0], [-tx, ty, -reach], [tx, ty, -reach], [tx, -ty, -reach], [-tx, -ty, -reach]].map((c) =>
+      // the camera the editor holds: larger, and white
+      const held = i === this.selected;
+      const far = held ? reach * 1.7 : reach;
+      const ty = Math.tan(camera.yfov / 2) * far, tx = ty * camera.aspect;
+      const points = [[0, 0, 0], [-tx, ty, -far], [tx, ty, -far], [tx, -ty, -far], [-tx, -ty, -far]].map((c) =>
         corner.set(c[0], c[1], c[2]).applyQuaternion(pose.quaternion).add(pose.position).clone()
       );
       const pairs = [0, 1, 0, 2, 0, 3, 0, 4, 1, 2, 2, 3, 3, 4, 4, 1];
-      const colour = routeColor(at(i));
+      const colour = held ? new THREE.Color(1, 1, 1) : routeColor(at(i));
       for (let k = 0; k < 16; k++) {
         points[pairs[k]].toArray(lines, (i * 16 + k) * 3);
         colour.toArray(lineColors, (i * 16 + k) * 3);
@@ -386,20 +580,105 @@ export class Viewer {
     const frusta = new THREE.BufferGeometry();
     frusta.setAttribute('position', new THREE.BufferAttribute(lines, 3));
     frusta.setAttribute('color', new THREE.BufferAttribute(lineColors, 3));
-    group.add(new THREE.LineSegments(frusta, new THREE.LineBasicMaterial({ vertexColors: true })));
+    group.add(new THREE.LineSegments(frusta, clearOfEye(new THREE.LineBasicMaterial({ vertexColors: true }))));
 
     // where it starts and where it ends
     const ends = count > 1 ? [0, count - 1] : [0];
     for (const i of ends) {
-      const ball = new THREE.Mesh(new THREE.SphereGeometry(reach * (i === 0 ? 0.2 : 0.14), 16, 12), new THREE.MeshBasicMaterial({ color: routeColor(at(i)) }));
+      const ball = new THREE.Mesh(new THREE.SphereGeometry(reach * (i === 0 ? 0.2 : 0.14), 16, 12), clearOfEye(new THREE.MeshBasicMaterial({ color: routeColor(at(i)) })));
       ball.position.copy(poses[i].position);
       group.add(ball);
     }
+    if (poses[this.selected]) {
+      const ball = new THREE.Mesh(new THREE.SphereGeometry(reach * 0.17, 16, 12), clearOfEye(new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false })));
+      ball.renderOrder = 3;
+      ball.position.copy(poses[this.selected].position);
+      group.add(ball);
+    }
+    this.reach = reach;
 
-    group.visible = this.routeOn;
+    group.visible = this.routeOn && !this.flight;
     this.route = group;
     this.scene.add(group);
     this.dirty = true;
+  }
+
+  // The view as it is now, as a camera of the file: for a route that is drawn by hand.
+  viewCamera() {
+    this.camera.updateMatrixWorld();
+    const m = new THREE.Matrix4().copy(this.model.matrixWorld).invert().multiply(this.camera.matrixWorld);
+    const position = new THREE.Vector3(), quaternion = new THREE.Quaternion(), scale = new THREE.Vector3();
+    m.decompose(position, quaternion, scale);
+    m.compose(position, quaternion, scale.set(1, 1, 1));
+    const like = this.cameras[this.selected] || this.cameras[0];
+    return { name: '', matrix: m.toArray(), yfov: THREE.MathUtils.degToRad(this.camera.fov), aspect: like ? like.aspect : Math.max(1, this.camera.aspect) };
+  }
+
+  // Puts the eye where camera i of the route stands, looking the way it looks.
+  // (The view stays upright: a camera that is rolled is looked through level.)
+  lookThrough(i) {
+    const camera = this.cameras[i];
+    if (!camera || !this.model) return;
+    this.stopRoute();
+    const pose = this.place(camera);
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(pose.quaternion);
+    // turn about what it looks at: the middle of the scene, as far as that lies ahead
+    const ahead = Math.max(this.radius * 0.35, -pose.position.dot(forward));
+    this.camera.position.copy(pose.position);
+    this.controls.target.copy(pose.position).addScaledVector(forward, ahead);
+    this.camera.near = Math.min(this.camera.near, 0.002);
+    this.camera.fov = Math.min(100, Math.max(20, THREE.MathUtils.radToDeg(camera.yfov)));
+    this.camera.updateProjectionMatrix();
+    const least = this.controls.minDistance;
+    this.controls.minDistance = Math.min(least, ahead * 0.5);
+    this.controls.update();
+    this.dirty = true;
+  }
+
+  // What the selected camera sees, small, in the lower left corner of the view.
+  drawInset() {
+    const camera = this.cameras[this.selected], pose = this.poses && this.poses[this.selected];
+    const show = this.insetOn && !!camera && !!pose && !this.flight && !!this.cloud;
+    if (this.inset.hidden === show) this.inset.hidden = !show;
+    if (!show) return;
+    const renderer = this.renderer;
+    const cssW = this.container.clientWidth || 1, cssH = this.container.clientHeight || 1;
+    let w = Math.min(300, cssW * 0.36), h = w / camera.aspect;
+    if (h > cssH * 0.42) {
+      h = cssH * 0.42;
+      w = h * camera.aspect;
+    }
+    w = Math.round(w);
+    h = Math.round(h);
+    const margin = 10;
+    Object.assign(this.inset.style, { width: w + 'px', height: h + 'px' });
+    this.inset.dataset.label = `camera ${this.selected + 1}`;
+    const eye = this.eye;
+    eye.position.copy(pose.position);
+    eye.quaternion.copy(pose.quaternion);
+    eye.fov = THREE.MathUtils.radToDeg(camera.yfov);
+    eye.aspect = w / h;
+    eye.near = Math.min(this.camera.near, 0.002);
+    eye.far = this.camera.far;
+    eye.updateProjectionMatrix();
+    eye.updateMatrixWorld();
+    const u = this.material.uniforms;
+    const full = this.renderer.domElement.height || 1, small = h * renderer.getPixelRatio();
+    u.uScale.value = (small / (2 * Math.tan(camera.yfov / 2))) * this.model.scale.x;
+    u.uMinPx.value *= Math.max(0.6, small / full);
+    u.uMaxPx.value *= Math.max(0.6, small / full);
+    const clear = renderer.getClearColor(new THREE.Color()), alpha = renderer.getClearAlpha();
+    const routeShown = this.route && this.route.visible;
+    if (this.route) this.route.visible = false;
+    renderer.setScissorTest(true);
+    renderer.setScissor(margin, margin, w, h);
+    renderer.setViewport(margin, margin, w, h);
+    renderer.setClearColor(0x14151a, 1);
+    renderer.render(this.scene, eye);
+    renderer.setScissorTest(false);
+    renderer.setViewport(0, 0, cssW, cssH);
+    renderer.setClearColor(clear, alpha);
+    if (this.route) this.route.visible = routeShown;
   }
 
   setRoute(on) {

@@ -664,6 +664,15 @@ function showMeta(items) {
   }
 }
 
+// The motion route is the cameras: a scene without them has none to show, and two make a flight.
+function showRouteState(cameras) {
+  $('tog-route').disabled = !cameras;
+  $('tog-fly').disabled = cameras < 2;
+  $('tog-route').title = cameras
+    ? 'The way the camera went: a line from the first frame (red) to the last (violet), with each frame\'s camera on it'
+    : 'This scene holds no cameras, so there is no motion route to show. Edit can draw one.';
+}
+
 async function showJob(job) {
   const r = job.result;
   keepEdits();
@@ -707,13 +716,7 @@ async function showJob(job) {
     const counted = job.edited ? await v.show(await job.edited.arrayBuffer(), 'glb') : await v.show(await r.blob.arrayBuffer(), r.format);
     if (shownId === job.id) {
       if (!job.edited) meta(counted);
-      // the motion route is the cameras: a scene without them has none to show
-      const hasRoute = counted.cameras > 0;
-      $('tog-route').disabled = !hasRoute;
-      $('tog-fly').disabled = counted.cameras < 2;
-      $('tog-route').title = hasRoute
-        ? 'The way the camera went: a line from the first frame (red) to the last (violet), with each frame\'s camera on it'
-        : 'This file holds no cameras, so there is no motion route to show (a .ply never does; ask for .glb)';
+      showRouteState(counted.cameras);
       if (editing) await getEditor();
     }
   } catch (e) {
@@ -771,12 +774,35 @@ function setEditStatus(text, cls = '') {
   el.textContent = text;
 }
 
+let angleEpoch = -1; // the editor's, as the angle sliders last saw it
+
 function showEditState(state) {
   const none = !state.selected;
   $('ed-hint').textContent =
     `${state.points.toLocaleString()} points. ` +
-    (none ? 'Nothing selected: Colour and Clean up work on the whole scene.' : `${state.selected.toLocaleString()} selected: Region and Clean up work on them.`);
+    (none ? 'Nothing selected: Colour, Clean up and Surface work on the whole scene.' : `${state.selected.toLocaleString()} selected: Region, Clean up and Surface work on them.`);
   $('ed-crop').disabled = $('ed-delete').disabled = $('ed-grow').disabled = none;
+
+  // the route and the camera picked from it
+  const held = state.camera >= 0;
+  $('ed-cam-label').textContent = held ? `camera ${state.camera + 1} of ${state.cameras}` : state.cameras ? `${state.cameras} cameras` : 'no cameras';
+  $('ed-cam-prev').disabled = $('ed-cam-next').disabled = !state.cameras;
+  $('ed-cam-set').disabled = $('ed-cam-look').disabled = $('ed-cam-delete').disabled = !held;
+  $$('#editor [data-angle]').forEach((input) => (input.disabled = !held));
+  if (state.angleEpoch !== angleEpoch) {
+    angleEpoch = state.angleEpoch;
+    $('ed-cam-pan').value = $('ed-cam-tilt').value = $('ed-cam-roll').value = 0;
+    if (held) $('ed-cam-fov').value = Math.round(state.fov);
+  }
+  $('ed-route-remove').disabled = $('ed-route-reverse').disabled = !state.cameras;
+  $('ed-route-smooth').disabled = state.cameras < 3;
+  showRouteState(state.cameras);
+
+  // the mesh, once the scene was converted
+  $$('#editor [data-mesh]').forEach((b) => (b.disabled = !state.mesh));
+  $('ed-mesh-off').disabled = !state.mesh;
+  $('ed-mesh').setAttribute('aria-pressed', String(!!state.mesh));
+
   $('ed-undo').disabled = !state.canUndo;
   $('ed-redo').disabled = !state.canRedo;
   const job = shownJob();
@@ -792,6 +818,7 @@ async function getEditor() {
     editor.brushSize = Number($('ed-brush').value);
     editor.tolerance = Number($('ed-tolerance').value) / 100;
     editor.visibleOnly = $('ed-visible').checked;
+    viewer.insetOn = $('ed-cam-inset').checked;
   }
   if (!viewer.cloud) return null;
   if (!editor.active) {
@@ -838,7 +865,16 @@ function setTool(tool) {
   $('ed-brush-opt').hidden = tool !== 'brush';
   $('ed-box-opt').hidden = tool !== 'box';
   $('ed-wand-opt').hidden = tool !== 'wand';
-  if (tool !== 'orbit') {
+  if (tool === 'camera') {
+    // the cameras have to be in sight, and to stand still, to be taken hold of
+    $('tog-rotate').setAttribute('aria-pressed', 'false');
+    if (viewer) {
+      viewer.stopRoute();
+      viewer.setAutoRotate(false);
+    }
+    showRoute();
+    setEditStatus('Click a camera of the route to pick it, drag it to move it. Dragging elsewhere turns the scene.');
+  } else if (tool !== 'orbit') {
     // a scene that turns by itself cannot be drawn on
     $('tog-rotate').setAttribute('aria-pressed', 'false');
     if (viewer) {
@@ -850,8 +886,14 @@ function setTool(tool) {
         : tool === 'box' ? 'Drag a rectangle to select. Shift-drag takes away. The right button turns the scene.'
           : 'Click a colour to select its area. Shift-click takes away. The right button turns the scene.'
     );
-  } else if (/right button/.test($('ed-status').textContent)) setEditStatus('');
+  } else if (/right button|Click a camera/.test($('ed-status').textContent)) setEditStatus('');
   if (editor) editor.setTool(tool);
+}
+
+// the route drawn, whatever the "Motion route" button said: it is being worked on
+function showRoute() {
+  $('tog-route').setAttribute('aria-pressed', 'true');
+  if (viewer) viewer.setRoute(true);
 }
 
 $('tog-edit').addEventListener('click', async () => {
@@ -859,8 +901,9 @@ $('tog-edit').addEventListener('click', async () => {
   $('tog-edit').setAttribute('aria-pressed', String(editing));
   $('editor').hidden = !editing;
   if (!editing) {
-    // the edits stay; only the selecting stops
+    // the edits stay; only the selecting stops, and no camera is held
     setTool('orbit');
+    if (editor && editor.active) editor.selectCamera(-1);
     return;
   }
   if (viewerFailed) {
@@ -895,6 +938,72 @@ $('ed-darken').addEventListener('click', () => edit('Darkening…', (ed) => ed.b
 $('ed-stray').addEventListener('click', () => edit('Looking for stray points…', (ed) => ed.removeStray(Number($('ed-stray-n').value))));
 $('ed-thin').addEventListener('click', () => edit('Thinning out…', (ed) => ed.thin()));
 
+// ─── what the surface is made of
+$('ed-surface').addEventListener('click', () => edit('Working out the surface…', (ed) => ed.applyMaterial(Number($('ed-material').value))));
+$('ed-surface-off').addEventListener('click', () => edit('', (ed) => ed.applyMaterial(0)));
+
+// ─── the motion route and its cameras
+const routeEdit = (id, label, fn) =>
+  $(id).addEventListener('click', () =>
+    edit(label, (ed) => {
+      showRoute();
+      return fn(ed);
+    })
+  );
+routeEdit('ed-route-new', '', (ed) => {
+  if (ed.cameras.length) ed.removeRoute();
+  setTool('camera');
+  return 'A new route. Move the view to where it starts and press "Add at view"; then on to the next place, and so on.';
+});
+routeEdit('ed-route-circle', '', (ed) => ed.circleRoute());
+routeEdit('ed-route-smooth', '', (ed) => ed.smoothRoute());
+routeEdit('ed-route-reverse', '', (ed) => ed.reverseRoute());
+routeEdit('ed-route-remove', '', (ed) => ed.removeRoute());
+routeEdit('ed-cam-prev', '', (ed) => ed.stepCamera(-1));
+routeEdit('ed-cam-next', '', (ed) => ed.stepCamera(1));
+routeEdit('ed-cam-add', '', (ed) => ed.addCamera());
+routeEdit('ed-cam-set', '', (ed) => ed.cameraFromView());
+routeEdit('ed-cam-delete', '', (ed) => ed.deleteCamera());
+$('ed-cam-look').addEventListener('click', () =>
+  edit('', (ed) => {
+    $('tog-rotate').setAttribute('aria-pressed', 'false');
+    return ed.lookThrough();
+  })
+);
+$$('#editor [data-angle]').forEach((input) => {
+  input.addEventListener('input', () => {
+    if (!editor || !editor.active) return;
+    showRoute();
+    editor.adjustCamera({ pan: Number($('ed-cam-pan').value), tilt: Number($('ed-cam-tilt').value), roll: Number($('ed-cam-roll').value), fov: Number($('ed-cam-fov').value) });
+  });
+  input.addEventListener('change', () => editor && editor.active && editor.endAdjust());
+});
+$('ed-cam-inset').addEventListener('change', (e) => {
+  if (!viewer) return;
+  viewer.insetOn = e.target.checked;
+  viewer.dirty = true;
+});
+
+// ─── the scene as a 3D asset
+$('ed-mesh').addEventListener('click', () =>
+  edit('Making a surface of the points…', (ed) => {
+    setTool('orbit');
+    return ed.buildMesh(Number($('ed-mesh-detail').value));
+  })
+);
+$('ed-mesh-off').addEventListener('click', () => edit('', (ed) => (ed.dropMesh(), 'The points again.')));
+$$('#editor [data-mesh]').forEach((b) =>
+  b.addEventListener('click', () =>
+    edit('Writing the file…', (ed) => {
+      const blob = ed.meshBlob(b.dataset.mesh);
+      if (!blob) return 'Convert the scene to a mesh first.';
+      const job = shownJob();
+      const name = saveBlob(blob, `${job ? job.stem : 'scene'}-asset.${b.dataset.mesh}`);
+      return `Saved ${name}, ${fmtBytes(blob.size)}.`;
+    })
+  )
+);
+
 $('ed-undo').addEventListener('click', () => edit('', (ed) => (ed.undo(), 'Undone.')));
 $('ed-redo').addEventListener('click', () => edit('', (ed) => (ed.redo(), 'Redone.')));
 $('ed-reset').addEventListener('click', () => {
@@ -909,16 +1018,22 @@ $('ed-save').addEventListener('click', () =>
   edit('Writing the file…', (ed) => {
     const job = shownJob();
     const blob = ed.exportBlob();
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${job ? job.stem : 'scene'}-edited.glb`;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    return `Saved ${a.download}, ${fmtBytes(blob.size)}.`;
+    const name = saveBlob(blob, `${job ? job.stem : 'scene'}-edited.glb`);
+    return `Saved ${name}, ${fmtBytes(blob.size)}.`;
   })
 );
+
+// hands a file to the browser to save; returns its name
+function saveBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  return name;
+}
 
 document.addEventListener('keydown', (e) => {
   if (!editing || !(e.ctrlKey || e.metaKey) || e.altKey || e.target.closest('input, textarea, select, dialog')) return;

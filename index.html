@@ -8,7 +8,7 @@
   <title>Video to 3D</title>
   <meta name="description" content="Turn a video into a 3D scene: drop a clip, look around the place it was filmed in, follow the route the camera took, edit and download it.">
   <link rel="icon" type="image/svg+xml" href="logo.svg">
-  <link rel="stylesheet" href="styles.css?v=6">
+  <link rel="stylesheet" href="styles.css?v=7">
   <!-- three.js is vendored in vendor/three and loaded only when a scene is shown -->
   <script type="importmap">{ "imports": { "three": "./vendor/three/three.module.min.js" } }</script>
   <script>
@@ -68,7 +68,7 @@
 
       <ul class="tips">
         <li>Film one place while moving through it or around it. A short clip is plenty.</li>
-        <li>A scene can be changed after it arrives: press <strong>Edit</strong> under the viewer. A <code>.glb</code> or <code>.ply</code> dropped here opens too.</li>
+        <li>A scene can be changed after it arrives: press <strong>Edit</strong> under the viewer to cut it, give its surfaces a material, redraw the camera's route or turn it into a mesh. A <code>.glb</code> or <code>.ply</code> dropped here opens too.</li>
       </ul>
     </div>
 
@@ -157,7 +157,74 @@
               <button class="tog" type="button" id="ed-thin" title="Keep every other point: half the file, the same scene. Press again for less">Thin out</button>
             </div>
           </div>
-          <p class="ed-hint" id="ed-hint">Region and Clean up work on the selection, or on the whole scene when nothing is selected.</p>
+          <div class="ed-row">
+            <span class="ed-label">Surface</span>
+            <div class="ed-tools">
+              <label class="ed-opt">made of
+                <select id="ed-material" aria-label="What the surface is made of">
+                  <option value="2">plastic</option>
+                  <option value="5">metal</option>
+                  <option value="6">mirror</option>
+                  <option value="7">glass</option>
+                  <option value="4">ceramic</option>
+                  <option value="3">rubber</option>
+                  <option value="1">matte</option>
+                </select>
+              </label>
+              <button class="tog" type="button" id="ed-surface" title="Light the selection (or the whole scene) as a surface of this material">Apply material</button>
+              <button class="tog" type="button" id="ed-surface-off" title="Back to the colours as they were filmed, with no light on them">As filmed</button>
+            </div>
+          </div>
+          <div class="ed-row">
+            <span class="ed-label">Route</span>
+            <div class="ed-tools">
+              <button class="tog" type="button" id="ed-route-new" title="Clear the route and place its cameras yourself, one view after the other">New route</button>
+              <button class="tog" type="button" id="ed-route-circle" title="A new route: a full circle about what the view looks at, at the distance the view is seen from">Circle</button>
+              <span class="ed-break"></span>
+              <button class="tog" type="button" id="ed-route-smooth" title="Even out the shake of the route">Smooth</button>
+              <button class="tog" type="button" id="ed-route-reverse" title="Run the route from its end to its start">Reverse</button>
+              <button class="tog" type="button" id="ed-route-remove" title="Take the motion route out of the scene">Remove route</button>
+            </div>
+          </div>
+          <div class="ed-row">
+            <span class="ed-label">Camera</span>
+            <div class="ed-tools">
+              <button class="tog" type="button" data-tool="camera" aria-pressed="false" title="Click a camera of the route to pick it, drag it to move it">Pick / move</button>
+              <button class="tog tog-step" type="button" id="ed-cam-prev" aria-label="The camera before" title="The camera before">◀</button>
+              <span class="ed-cam" id="ed-cam-label">none picked</span>
+              <button class="tog tog-step" type="button" id="ed-cam-next" aria-label="The next camera" title="The next camera">▶</button>
+              <span class="ed-break"></span>
+              <button class="tog" type="button" id="ed-cam-add" title="A new camera where the view is seen from, after the picked one">Add at view</button>
+              <button class="tog" type="button" id="ed-cam-set" title="Move the picked camera to where the view is seen from, looking where the view looks">Set from view</button>
+              <button class="tog" type="button" id="ed-cam-look" title="See the scene from the picked camera">Look through</button>
+              <button class="tog" type="button" id="ed-cam-delete" title="Take the picked camera out of the route">Delete</button>
+              <span class="ed-line"></span>
+              <label class="ed-opt" title="Turn the camera to the left or right">pan <input type="range" id="ed-cam-pan" data-angle min="-90" max="90" value="0" step="1"></label>
+              <label class="ed-opt" title="Turn the camera down or up">tilt <input type="range" id="ed-cam-tilt" data-angle min="-90" max="90" value="0" step="1"></label>
+              <label class="ed-opt" title="Roll the camera about the way it looks">roll <input type="range" id="ed-cam-roll" data-angle min="-90" max="90" value="0" step="1"></label>
+              <label class="ed-opt" title="Field of view: how wide the camera sees">field of view <input type="range" id="ed-cam-fov" data-angle min="15" max="120" value="50" step="1"></label>
+              <label class="ed-opt" title="What the picked camera sees, in the corner of the viewer"><input type="checkbox" id="ed-cam-inset" checked> show its view</label>
+            </div>
+          </div>
+          <div class="ed-row">
+            <span class="ed-label">3D asset</span>
+            <div class="ed-tools">
+              <button class="tog" type="button" id="ed-mesh" title="Turn the points into a surface of triangles: a mesh other 3D programs, game engines and printers take">Convert to mesh</button>
+              <label class="ed-opt">
+                <select id="ed-mesh-detail" aria-label="How fine the mesh is">
+                  <option value="0.5">coarse</option>
+                  <option value="0.75" selected>medium</option>
+                  <option value="1">fine</option>
+                </select>
+              </label>
+              <span class="ed-break"></span>
+              <button class="tog" type="button" data-mesh="glb" disabled title="The mesh with its colours and materials, for game engines and 3D programs">Save .glb</button>
+              <button class="tog" type="button" data-mesh="ply" disabled title="The mesh with its colours">Save .ply</button>
+              <button class="tog" type="button" data-mesh="stl" disabled title="The shape alone, for a 3D printer">Save .stl</button>
+              <button class="tog" type="button" id="ed-mesh-off" disabled title="Show the points again">Back to points</button>
+            </div>
+          </div>
+          <p class="ed-hint" id="ed-hint">Region, Clean up and Surface work on the selection, or on the whole scene when nothing is selected.</p>
           <p class="status" id="ed-status" role="status" aria-live="polite"></p>
           <div class="ed-foot">
             <button class="tog" type="button" id="ed-undo" disabled>Undo</button>
@@ -251,6 +318,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="chase.js?v=5"></script>
-<script src="script.js?v=3"></script>
+<script src="script.js?v=4"></script>
 </body>
 </html>
