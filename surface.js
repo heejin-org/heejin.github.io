@@ -1,4 +1,4 @@
-// video-to-3d — what the points are made of, and the surface they lie on.
+// anything-to-3d — what the points are made of, and the surface they lie on.
 // Plain typed-array code with no dependencies, used by viewer.js and editor.js:
 // the surface materials, which points are neighbours, the direction the surface
 // faces at every point, and the points turned into a triangle mesh (a 3D asset)
@@ -8,7 +8,7 @@
 // the picture's own colour, untouched by any light. metal, rough, glass, coat
 // are what the viewer's shader and a .glb's PBR material are given.
 export const MATERIALS = [
-  { id: 'original', label: 'As filmed', metal: 0, rough: 1, glass: 0, coat: 0 },
+  { id: 'original', label: 'Original', metal: 0, rough: 1, glass: 0, coat: 0 },
   { id: 'matte', label: 'Matte', metal: 0, rough: 1, glass: 0, coat: 0 },
   { id: 'plastic', label: 'Plastic', metal: 0, rough: 0.36, glass: 0, coat: 0 },
   { id: 'rubber', label: 'Rubber', metal: 0, rough: 0.8, glass: 0, coat: 0 },
@@ -485,7 +485,7 @@ export function packGlb(json, arrays, isIndex = () => false) {
 }
 
 // binary glTF 2.0: one mesh, a primitive for every material, the colours on the vertices
-export function meshGlb(mesh, { generator = 'video-to-3d editor', name = 'asset' } = {}) {
+export function meshGlb(mesh, { generator = 'anything-to-3d editor', name = 'asset' } = {}) {
   const count = mesh.position.length / 3;
   const lut = linear16();
   const colors = new Uint16Array(count * 4);
@@ -520,7 +520,7 @@ export function meshGlb(mesh, { generator = 'video-to-3d editor', name = 'asset'
 export function meshPly(mesh) {
   const count = mesh.position.length / 3, faces = mesh.index.length / 3;
   const header =
-    `ply\nformat binary_little_endian 1.0\ncomment video-to-3d editor\nelement vertex ${count}\n` +
+    `ply\nformat binary_little_endian 1.0\ncomment anything-to-3d editor\nelement vertex ${count}\n` +
     'property float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\n' +
     `property uchar red\nproperty uchar green\nproperty uchar blue\nelement face ${faces}\nproperty list uchar int vertex_indices\nend_header\n`;
   const vertices = new DataView(new ArrayBuffer(count * 27));

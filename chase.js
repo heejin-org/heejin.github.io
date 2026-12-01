@@ -1,4 +1,4 @@
-// video-to-3d — the working animation, which is a little game of tag in a maze, a new maze each
+// anything-to-3d — the working animation, which is a little game of tag in a maze, a new maze each
 // time. A green monster wears a mask and five others, each a different colour, want it. Whoever
 // catches the one in the mask takes the mask and is chased in turn, the green one too: then it
 // has to catch the mask back. The round ends when the mask leaves by the exit: on the green
@@ -102,7 +102,7 @@ window.Chase = (() => {
     let on = false, timer = 0, next = 0, beat = 0, crumb = 0, pace = 1;
     let muted = false;
     try {
-      muted = localStorage.getItem('video-to-3d-sound') === 'off';
+      muted = localStorage.getItem('anything-to-3d-sound') === 'off';
     } catch {}
 
     function wake() {
@@ -216,7 +216,7 @@ window.Chase = (() => {
         muted = off;
         if (master) master.gain.setTargetAtTime(off ? 0 : 1, ac.currentTime, 0.03);
         try {
-          localStorage.setItem('video-to-3d-sound', off ? 'off' : 'on');
+          localStorage.setItem('anything-to-3d-sound', off ? 'off' : 'on');
         } catch {}
       },
     };

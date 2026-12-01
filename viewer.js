@@ -1,15 +1,20 @@
-// video-to-3d — the 3D viewer. An ES module, imported by script.js the first
-// time a scene has to be shown; three.js comes from vendor/three (see the
+// anything-to-3d — the 3D viewer. An ES module, imported by script.js the first
+// time a result has to be shown; three.js comes from vendor/three (see the
 // import map in index.html).
 //
-// A scene is a coloured point cloud and, in a .glb, the camera of every frame
-// it was made from: nodes "frame_000", "frame_001", ... Those cameras, in
-// order, are the motion route - the way the camera went while it filmed.
+// What is shown is one of two things. A scene (what a video-to-3D model makes)
+// is a coloured point cloud and, in a .glb, the camera of every frame it was
+// made from: nodes "frame_000", "frame_001", ... Those cameras, in order, are
+// the motion route - the way the camera went while it filmed. An object (what
+// an image-to-3D model makes) is a triangle mesh, shown as it is, lit, with
+// its own colours, textures and materials: the `solid`. The editor works on
+// points, so a solid is turned into points - sampled from its surface - the
+// first time they are asked for.
 
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/three/OrbitControls.js';
 import { GLTFLoader } from './vendor/three/GLTFLoader.js';
-import { MATERIALS, materialOf, estimateNormals } from './surface.js';
+import { MATERIALS, materialOf, estimateNormals, linear16 } from './surface.js';
 
 const SEL = '_sel';
 const MAT = '_mat'; // what each point is made of: a number into MATERIALS
@@ -37,6 +42,189 @@ function lut16() {
   return LUT16;
 }
 const toSrgb8 = (linear) => lut16()[Math.round(Math.min(1, Math.max(0, linear)) * 65535)];
+
+// The per-vertex metallic and roughness of a TRELLIS.2 mesh: the glTF
+// application attribute _METALLIC_ROUGHNESS (GLTFLoader lower-cases the name)
+// and the PLY properties `metallic`, `roughness`, mapped to the same name.
+const MR = '_metallic_roughness';
+
+// A standard material that reads metalness and roughness from that attribute
+// instead of using one value for the whole mesh.
+function withVertexPbr(material) {
+  if (!material.isMeshStandardMaterial) return material;
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>\nattribute vec2 ${MR};\nvarying vec2 vVertexMR;`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>\nvVertexMR = ${MR};`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vVertexMR;')
+      .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vVertexMR.x;')
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = max(vVertexMR.y, 0.04);');
+  };
+  material.customProgramCacheKey = () => 'vertex-pbr';
+  return material;
+}
+
+// for a mesh from a file that says nothing about materials (.ply, .obj)
+function plainMaterial(geometry) {
+  const colored = !!geometry.getAttribute('color');
+  const material = new THREE.MeshStandardMaterial({ color: colored ? 0xffffff : 0xc9ccd4, vertexColors: colored, metalness: 0, roughness: 0.6, side: THREE.DoubleSide });
+  return geometry.getAttribute(MR) ? withVertexPbr(material) : material;
+}
+
+function zUpToYUp(object) {
+  object.rotation.x = -Math.PI / 2;
+  return object;
+}
+
+function disposeSolid(root) {
+  root.traverse((child) => {
+    if (child.geometry) child.geometry.dispose();
+    for (const material of [].concat(child.userData.material || child.material || [])) {
+      for (const value of Object.values(material)) if (value && value.isTexture) value.dispose();
+      material.dispose();
+    }
+  });
+}
+
+// The pixels of a texture, for reading colours off it; null when it has none to read.
+function pixelsOf(texture) {
+  const image = texture && texture.image;
+  if (!image || !image.width || !image.height) return null;
+  try {
+    const scale = Math.min(1, 2048 / Math.max(image.width, image.height));
+    const w = Math.max(1, Math.round(image.width * scale)), h = Math.max(1, Math.round(image.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(image, 0, 0, w, h);
+    return { data: ctx.getImageData(0, 0, w, h).data, w, h, flip: texture.flipY };
+  } catch {
+    return null;
+  }
+}
+
+// An object as points: `want` of them, spread evenly over the surface of the
+// meshes under `solid`, each with the colour the surface has there (texture,
+// vertex colours or the material's own) and the way the surface faces.
+// toFile: takes the meshes' world coordinates to the ones the points are kept in.
+// -> { position, color, material, normal (3 signed bytes per point) }
+function samplePoints(solid, toFile, want) {
+  const parts = [];
+  solid.updateWorldMatrix(true, true);
+  solid.traverse((child) => {
+    if (child.isMesh && child.geometry.getAttribute('position')) parts.push(child);
+  });
+  const lut = linear16(); // sRGB 8 bit -> linear 16 bit
+  const v = new THREE.Vector3();
+  let total = 0;
+  const meshes = parts.map((part) => {
+    const g = part.geometry, pos = g.getAttribute('position');
+    const m = new THREE.Matrix4().multiplyMatrices(toFile, part.matrixWorld);
+    const p = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) v.fromBufferAttribute(pos, i).applyMatrix4(m).toArray(p, i * 3);
+    const index = g.index ? g.index.array : null;
+    const tris = Math.floor((index ? index.length : pos.count) / 3);
+    const area = new Float32Array(tris);
+    for (let t = 0; t < tris; t++) {
+      const a = (index ? index[t * 3] : t * 3) * 3, b = (index ? index[t * 3 + 1] : t * 3 + 1) * 3, c = (index ? index[t * 3 + 2] : t * 3 + 2) * 3;
+      const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
+      const wx = p[c] - p[a], wy = p[c + 1] - p[a + 1], wz = p[c + 2] - p[a + 2];
+      const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+      total += area[t] = Math.sqrt(nx * nx + ny * ny + nz * nz) * 0.5;
+    }
+    const material = [].concat(part.userData.material || part.material)[0];
+    const tint = material && material.color ? material.color : new THREE.Color(1, 1, 1);
+    const uv = g.getAttribute('uv');
+    return {
+      p, index, tris, area, tint,
+      white: tint.r === 1 && tint.g === 1 && tint.b === 1,
+      col: material && material.vertexColors === false ? null : g.getAttribute('color'),
+      uv,
+      map: uv && material && material.map ? pixelsOf(material.map) : null,
+      made: materialOf(material && material.name) || materialOf(part.name),
+    };
+  });
+  if (!(total > 0)) return null;
+
+  const position = new Float32Array(want * 3), color = new Uint8Array(want * 3), made = new Uint8Array(want), normal = new Int8Array(want * 3);
+  let seed = 0x9e3779b9;
+  const random = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const per = want / total;
+  let n = 0, owed = random();
+  for (const mesh of meshes) {
+    const { p, index, col, uv, map, tint, white } = mesh;
+    for (let t = 0; t < mesh.tris && n < want; t++) {
+      owed += mesh.area[t] * per;
+      if (owed < 1) continue;
+      const ia = index ? index[t * 3] : t * 3, ib = index ? index[t * 3 + 1] : t * 3 + 1, ic = index ? index[t * 3 + 2] : t * 3 + 2;
+      const a = ia * 3, b = ib * 3, c = ic * 3;
+      const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
+      const wx = p[c] - p[a], wy = p[c + 1] - p[a + 1], wz = p[c + 2] - p[a + 2];
+      let nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx = Math.round((nx / len) * 127);
+      ny = Math.round((ny / len) * 127);
+      nz = Math.round((nz / len) * 127);
+      for (; owed >= 1 && n < want; owed--, n++) {
+        let s = random(), r = random();
+        if (s + r > 1) {
+          s = 1 - s;
+          r = 1 - r;
+        }
+        const q = 1 - s - r, o = n * 3;
+        position[o] = p[a] * q + p[b] * s + p[c] * r;
+        position[o + 1] = p[a + 1] * q + p[b + 1] * s + p[c + 1] * r;
+        position[o + 2] = p[a + 2] * q + p[b + 2] * s + p[c + 2] * r;
+        normal[o] = nx;
+        normal[o + 1] = ny;
+        normal[o + 2] = nz;
+        made[n] = mesh.made;
+        let R = 1, G = 1, B = 1, plain = !map && !col;
+        if (map) {
+          const x = uv.getX(ia) * q + uv.getX(ib) * s + uv.getX(ic) * r, y = uv.getY(ia) * q + uv.getY(ib) * s + uv.getY(ic) * r;
+          const fy = y - Math.floor(y);
+          const px = Math.min(map.w - 1, Math.floor((x - Math.floor(x)) * map.w)), py = Math.min(map.h - 1, Math.floor((map.flip ? 1 - fy : fy) * map.h));
+          const k = (py * map.w + px) * 4;
+          if (white && !col) {
+            color[o] = map.data[k];
+            color[o + 1] = map.data[k + 1];
+            color[o + 2] = map.data[k + 2];
+            continue;
+          }
+          R = lut[map.data[k]] / 65535;
+          G = lut[map.data[k + 1]] / 65535;
+          B = lut[map.data[k + 2]] / 65535;
+        }
+        if (col) {
+          R *= col.getX(ia) * q + col.getX(ib) * s + col.getX(ic) * r;
+          G *= col.getY(ia) * q + col.getY(ib) * s + col.getY(ic) * r;
+          B *= col.getZ(ia) * q + col.getZ(ib) * s + col.getZ(ic) * r;
+        }
+        if (plain && white) {
+          R = 0.6; // no colours of its own: a light grey, as for points
+          G = 0.62;
+          B = 0.66;
+        } else {
+          R *= tint.r;
+          G *= tint.g;
+          B *= tint.b;
+        }
+        color[o] = toSrgb8(R);
+        color[o + 1] = toSrgb8(G);
+        color[o + 2] = toSrgb8(B);
+      }
+    }
+  }
+  if (n === want) return { position, color, material: made, normal };
+  return { position: position.slice(0, n * 3), color: color.slice(0, n * 3), material: made.slice(0, n), normal: normal.slice(0, n * 3) };
+}
 
 // The points of everything under `root` (point clouds, and the vertices of
 // meshes), in root's coordinates, with their colours as sRGB bytes.
@@ -104,13 +292,38 @@ function gatherPoints(root, skip) {
 // -> { position: Float32Array, color: Uint8Array (sRGB, 3 per point),
 //      material: Uint8Array (a number into MATERIALS per point),
 //      cameras: [{ matrix: number[16] (column-major, camera-to-world), yfov (radians), aspect }] }
+//
+// A file of triangles and no points is an object: it comes back whole, as
+// `solid` (a THREE.Object3D, y-up), and the three arrays are empty.
 export async function parseScene(buffer, format) {
+  const none = { position: new Float32Array(0), color: new Uint8Array(0), material: new Uint8Array(0) };
   if (format === 'ply') {
     const { PLYLoader } = await import('./vendor/three/PLYLoader.js');
-    const geometry = new PLYLoader().parse(buffer);
+    const loader = new PLYLoader();
+    loader.setCustomPropertyNameMapping({ [MR]: ['metallic', 'roughness'] });
+    const geometry = loader.parse(buffer);
+    if (geometry.index && geometry.index.count >= 3) {
+      if (!geometry.getAttribute('normal')) geometry.computeVertexNormals();
+      const mesh = new THREE.Mesh(geometry, plainMaterial(geometry));
+      // a mesh server writes .ply and .obj z-up, as generated; this page's own editor writes y-up
+      const own = /^ply[\s\S]{0,200}comment (video|anything)-to-3d/.test(new TextDecoder().decode(new Uint8Array(buffer, 0, Math.min(400, buffer.byteLength))));
+      return { ...none, cameras: [], solid: own ? mesh : zUpToYUp(mesh) };
+    }
     const data = gatherPoints(new THREE.Points(geometry), () => false);
     geometry.dispose();
     return { ...data, cameras: [] };
+  }
+  if (format === 'obj') {
+    const { OBJLoader } = await import('./vendor/three/OBJLoader.js');
+    const object = new OBJLoader().parse(new TextDecoder().decode(buffer));
+    let faces = false;
+    object.traverse((child) => {
+      if (!child.isMesh) return;
+      faces = true;
+      child.material = plainMaterial(child.geometry);
+    });
+    if (faces) return { ...none, cameras: [], solid: zUpToYUp(object) };
+    return { ...gatherPoints(object, () => false), cameras: [] };
   }
   const gltf = await new GLTFLoader().parseAsync(buffer, '');
   const root = gltf.scene || gltf.scenes[0];
@@ -127,7 +340,26 @@ export async function parseScene(buffer, format) {
     }
   });
   // the little pyramids the server draws for the cameras are drawn here from the cameras themselves
-  const data = gatherPoints(root, (child) => cameras.length > 0 && (child.name === 'cameras' || (child.parent && child.parent.name === 'cameras')));
+  const pyramid = (child) => cameras.length > 0 && (child.name === 'cameras' || (child.parent && child.parent.name === 'cameras'));
+  let points = 0, faces = 0;
+  root.traverse((child) => {
+    if (pyramid(child)) return;
+    if (child.isPoints) points++;
+    else if (child.isMesh) faces++;
+  });
+  if (faces && !points) {
+    const gone = [];
+    root.traverse((child) => {
+      if (child.isMesh && pyramid(child)) gone.push(child);
+      else if (child.isMesh && child.geometry.getAttribute(MR)) withVertexPbr(child.material);
+    });
+    for (const child of gone) {
+      child.removeFromParent();
+      child.geometry.dispose();
+    }
+    return { ...none, cameras, solid: root };
+  }
+  const data = gatherPoints(root, pyramid);
   root.traverse((child) => {
     if (child.geometry) child.geometry.dispose();
     for (const material of [].concat(child.material || [])) material.dispose();
@@ -241,6 +473,9 @@ export class Viewer {
     this.container = container;
     this.model = null; // the group holding the cloud, scaled and centred for the view
     this.cloud = null; // THREE.Points
+    this.solid = null; // an object: the meshes of the file, shown as they are
+    this.asPoints = false; // show a solid as the points sampled from it
+    this.wire = false;
     this.data = null; // { position, color, material }: the arrays the cloud draws
     this.cameras = []; // the frames' cameras, in the file's coordinates
     this.route = null; // what draws them
@@ -274,6 +509,7 @@ export class Viewer {
     this.controls.addEventListener('start', () => this.stopRoute());
 
     this.material = cloudMaterial();
+    this.clayMaterial = new THREE.MeshStandardMaterial({ color: 0xb9bcc6, metalness: 0, roughness: 0.75, side: THREE.DoubleSide });
 
     // for the mesh: a lamp that goes with the eye
     this.lamp = new THREE.DirectionalLight(0xffffff, 1.5);
@@ -338,33 +574,44 @@ export class Viewer {
     if (this.model) {
       this.scene.remove(this.model);
       if (this.cloud) this.cloud.geometry.dispose();
+      if (this.solid) disposeSolid(this.solid);
     }
     this.model = null;
     this.cloud = null;
+    this.solid = null;
+    this.asPoints = false;
     this.data = null;
     this.cameras = [];
     this.dirty = true;
   }
 
-  // buffer: the bytes of the scene file; format: glb | ply.
-  // Returns { points, cameras } as the viewer counted them.
+  // buffer: the bytes of the file; format: glb | ply | obj.
+  // Returns what the viewer counted: { points, cameras } for a scene,
+  // { solid: true, vertices, triangles, cameras } for an object.
   async show(buffer, format) {
     const parsed = await parseScene(buffer, format);
-    if (!parsed.position.length) throw new Error('The file holds no points.');
+    if (!parsed.solid && !parsed.position.length) throw new Error('The file holds no points and no mesh.');
     this.clear();
     this.cameras = parsed.cameras;
 
-    // Centre it and bring it to a unit-ish size. A few far-off points must not
-    // decide either, so the box is the one holding the middle 96% on each axis.
-    const p = parsed.position, n = p.length / 3;
-    const step = Math.max(1, Math.floor(n / 20000));
+    // Centre it and bring it to a unit-ish size.
     const lo = [0, 0, 0], hi = [0, 0, 0];
-    for (let a = 0; a < 3; a++) {
-      const values = [];
-      for (let i = 0; i < n; i += step) values.push(p[i * 3 + a]);
-      values.sort((x, y) => x - y);
-      lo[a] = values[Math.floor((values.length - 1) * 0.02)];
-      hi[a] = values[Math.ceil((values.length - 1) * 0.98)];
+    const p = parsed.position, n = p.length / 3;
+    if (parsed.solid) {
+      const box = new THREE.Box3().setFromObject(parsed.solid);
+      if (box.isEmpty()) throw new Error('The file holds an empty mesh.');
+      box.min.toArray(lo);
+      box.max.toArray(hi);
+    } else {
+      // A few far-off points must not decide either, so the box is the one holding the middle 96% on each axis.
+      const step = Math.max(1, Math.floor(n / 20000));
+      for (let a = 0; a < 3; a++) {
+        const values = [];
+        for (let i = 0; i < n; i += step) values.push(p[i * 3 + a]);
+        values.sort((x, y) => x - y);
+        lo[a] = values[Math.floor((values.length - 1) * 0.02)];
+        hi[a] = values[Math.ceil((values.length - 1) * 0.98)];
+      }
     }
     for (const camera of this.cameras) {
       for (let a = 0; a < 3; a++) {
@@ -378,18 +625,97 @@ export class Viewer {
     pivot.scale.setScalar(scale);
     pivot.position.set(-(lo[0] + hi[0]) * 0.5 * scale, -(lo[1] + hi[1]) * 0.5 * scale, -(lo[2] + hi[2]) * 0.5 * scale);
     this.radius = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) * scale * 0.5;
-
-    this.cloud = new THREE.Points(new THREE.BufferGeometry(), this.material);
-    this.cloud.frustumCulled = false;
-    pivot.add(this.cloud);
     this.model = pivot;
     this.scene.add(pivot);
+
+    let counted;
+    if (parsed.solid) {
+      this.solid = parsed.solid;
+      pivot.add(this.solid);
+      let vertices = 0, triangles = 0;
+      this.solid.traverse((child) => {
+        if (!child.isMesh) return;
+        child.userData.material = child.material;
+        child.frustumCulled = false;
+        const position = child.geometry.getAttribute('position');
+        vertices += position.count;
+        triangles += Math.floor((child.geometry.index ? child.geometry.index.count : position.count) / 3);
+      });
+      this.scene.environment = this.environment(); // what its materials reflect
+      this.scene.environmentIntensity = 0.6;
+      this.applySolidMaterials();
+      counted = { solid: true, points: 0, vertices, triangles, cameras: this.cameras.length };
+    } else {
+      this.newCloud({ position: parsed.position, color: parsed.color, material: parsed.material });
+      counted = { points: n, cameras: this.cameras.length };
+    }
     pivot.updateMatrixWorld(true);
-    this.setPoints({ position: parsed.position, color: parsed.color, material: parsed.material });
 
     this.buildRoute();
     this.resetView();
-    return { points: n, cameras: this.cameras.length };
+    return counted;
+  }
+
+  newCloud(data) {
+    this.cloud = new THREE.Points(new THREE.BufferGeometry(), this.material);
+    this.cloud.frustumCulled = false;
+    this.model.add(this.cloud);
+    this.model.updateMatrixWorld(true);
+    this.setPoints(data);
+    this.showParts();
+  }
+
+  // ───────────── an object: a mesh, shown as it is
+
+  // Which of the three is in sight: the editor's mesh, the object as it came, or the points.
+  showParts() {
+    const solid = !!this.solid && !this.asPoints && !this.mesh;
+    if (this.solid) this.solid.visible = solid;
+    if (this.cloud) this.cloud.visible = !solid && !this.mesh;
+    this.dirty = true;
+  }
+
+  // the object's own materials, or the shape alone; with or without its triangles drawn as lines
+  applySolidMaterials() {
+    if (!this.solid) return;
+    this.clayMaterial.wireframe = this.wire;
+    this.solid.traverse((child) => {
+      if (!child.isMesh) return;
+      child.material = this.clay ? this.clayMaterial : child.userData.material;
+      for (const material of [].concat(child.material)) material.wireframe = this.wire;
+    });
+    this.dirty = true;
+  }
+
+  // The points of an object, sampled from its surface the first time they are
+  // wanted. Returns how many there are (0: there is nothing to make points of).
+  needPoints() {
+    if (this.cloud) return this.data.position.length / 3;
+    if (!this.solid || !this.model) return 0;
+    let vertices = 0;
+    this.solid.traverse((child) => {
+      if (child.isMesh) vertices += child.geometry.getAttribute('position').count;
+    });
+    this.model.updateMatrixWorld(true);
+    const toFile = new THREE.Matrix4().copy(this.model.matrixWorld).invert();
+    const data = samplePoints(this.solid, toFile, Math.min(600000, Math.max(250000, vertices)));
+    if (!data) return 0;
+    keepNormals(data.position, data.normal);
+    this.newCloud({ position: data.position, color: data.color, material: data.material });
+    return data.position.length / 3;
+  }
+
+  // an object shown as its points (the editor works on those) or as the mesh it came as
+  setAsPoints(on) {
+    if (on && !this.needPoints()) return false;
+    this.asPoints = on;
+    this.showParts();
+    return true;
+  }
+
+  setWireframe(on) {
+    this.wire = on;
+    this.applySolidMaterials();
   }
 
   // The arrays the cloud draws; `sel` (one byte per point) is the editor's selection.
@@ -484,8 +810,7 @@ export class Viewer {
     this.mesh = new THREE.Mesh(g, materials);
     this.mesh.frustumCulled = false;
     this.model.add(this.mesh);
-    this.cloud.visible = false;
-    this.dirty = true;
+    this.showParts();
   }
 
   hideMesh() {
@@ -494,8 +819,7 @@ export class Viewer {
     this.mesh.geometry.dispose();
     for (const material of this.mesh.material) material.dispose();
     this.mesh = null;
-    if (this.cloud) this.cloud.visible = true;
-    this.dirty = true;
+    this.showParts();
   }
 
   // ───────────── the motion route
@@ -638,7 +962,7 @@ export class Viewer {
   // What the selected camera sees, small, in the lower left corner of the view.
   drawInset() {
     const camera = this.cameras[this.selected], pose = this.poses && this.poses[this.selected];
-    const show = this.insetOn && !!camera && !!pose && !this.flight && !!this.cloud;
+    const show = this.insetOn && !!camera && !!pose && !this.flight && !!this.model;
     if (this.inset.hidden === show) this.inset.hidden = !show;
     if (!show) return;
     const renderer = this.renderer;
@@ -753,8 +1077,10 @@ export class Viewer {
   // so the scene and the way through it are both in sight.
   resetView() {
     this.stopRoute();
-    const distance = (this.radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2))) * 0.82;
-    const from = new THREE.Vector3(0.25, 0.3, 1);
+    // an object is looked at from outside, all of it; a scene from a little way in
+    const object = !!this.solid && !this.cameras.length;
+    const distance = (this.radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2))) * (object ? 0.95 : 0.82);
+    const from = object ? new THREE.Vector3(0.55, 0.38, 0.75) : new THREE.Vector3(0.25, 0.3, 1);
     if (this.cameras.length && this.model) {
       const first = this.place(this.cameras[0]);
       const back = new THREE.Vector3(0, 0, 1).applyQuaternion(first.quaternion);
@@ -776,9 +1102,10 @@ export class Viewer {
     this.controls.autoRotate = on;
   }
 
-  // the shape alone: the points without the picture's colours, darker with distance
+  // the shape alone: the points without their colours, darker with distance; an object in plain grey
   setClay(on) {
     this.clay = on;
+    this.applySolidMaterials();
     this.dirty = true;
   }
 
@@ -794,6 +1121,7 @@ export class Viewer {
     this.clear();
     this.controls.dispose();
     this.material.dispose();
+    this.clayMaterial.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }

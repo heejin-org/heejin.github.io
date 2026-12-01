@@ -1,5 +1,11 @@
-// video-to-3d — playground and page behaviour. No dependencies; the 3D viewer
-// (viewer.js + vendor/three) is loaded the first time a scene has to be shown.
+// anything-to-3d — playground and page behaviour. No dependencies; the 3D viewer
+// (viewer.js + vendor/three) is loaded the first time a result has to be shown.
+//
+// The page talks to one endpoint and does not care which model is behind it: a
+// video-to-3D model answers with a scene (points, and the cameras of the
+// frames), an image-to-3D model with an object (a mesh). What the server says
+// about itself in /models, when it says anything, only tunes the wording and
+// which options are sent.
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -15,15 +21,24 @@ const DEFAULTS = {
   maxFrames: '',
   pipeline: '',
   format: 'glb',
+  pictures: 'together', // several pictures dropped at once: together (one request, one result of them all) | each (one result each)
+  // for a model that makes scenes
   confidence: '',
   maxPoints: '',
   cameras: true,
+  // for a model that makes objects
+  seed: '',
+  steps: '',
+  guidance: '',
+  background: '',
+  texture: true,
 };
-const STORE = 'video-to-3d-settings';
+const STORE = 'anything-to-3d-settings';
+const OLD_STORE = 'video-to-3d-settings'; // the page this one grew out of: its endpoint and key carry over
 
 function loadSettings() {
   try {
-    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(STORE) || '{}') };
+    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(STORE) || localStorage.getItem(OLD_STORE) || '{}') };
   } catch {
     return { ...DEFAULTS };
   }
@@ -92,18 +107,54 @@ function unreachableReason(endpoint) {
   return 'Check the address, that the server is running, and that it allows requests from web pages (CORS).';
 }
 
-// { ok, label, detail }. The label says online or not, and never which model file the server runs.
+// What the server says about its model in /models, as far as this page uses it:
+// { type: 'scene' | 'object' | '', pipelines: [..], formats: [..] | null }.
+// A server or gateway that says nothing gives type '', and nothing is assumed.
+function describeServer(data, s) {
+  const list = data && Array.isArray(data.data) ? data.data : [];
+  const entry = (s.model && list.find((m) => m && m.id === s.model)) || list.find((m) => m && m.meta && m.meta.type) || null;
+  const meta = (entry && entry.meta) || {};
+  const said = String(meta.type || '');
+  const strings = (value) => (Array.isArray(value) ? value.map(String) : []);
+  return {
+    type: /video|scene/.test(said) ? 'scene' : /image-to-3d|mesh|object/.test(said) ? 'object' : '',
+    pipelines: strings(meta.pipelines),
+    formats: Array.isArray(meta.output_formats) ? strings(meta.output_formats) : null,
+  };
+}
+const NO_SERVER = { type: '', pipelines: [], formats: null };
+let server = NO_SERVER; // of the endpoint in the settings, as last probed
+
+// { ok, label, detail, server }. The label says online or not, and never which model file the server runs.
 async function probe(s = settings) {
-  if (!s.endpoint) return { ok: false, unset: true, label: 'offline', detail: 'No API endpoint yet: enter the address of your video-to-3D server in Settings.' };
+  if (!s.endpoint) return { ok: false, unset: true, label: 'offline', detail: 'No API endpoint yet: enter the address of your 3D server in Settings.' };
   const base = apiBase(s.endpoint);
   try {
-    const { res } = await fetchJson(base + '/models', s);
+    const { res, data } = await fetchJson(base + '/models', s);
     if (res.status === 401 || res.status === 403) return { ok: false, label: 'key rejected', detail: 'The server answered, but refused the API key. Set it in Settings.' };
     if (!res.ok) return { ok: false, label: 'error ' + res.status, detail: `The server answered ${res.status} for ${base}/models.` };
-    return { ok: true, label: 'online', detail: '' };
+    return { ok: true, label: 'online', detail: '', server: describeServer(data, s) };
   } catch {
     return { ok: false, label: 'offline', detail: 'No answer from the server. ' + unreachableReason(s.endpoint) };
   }
+}
+
+const MAKES = { scene: 'a scene from a video or pictures', object: 'a 3D object from one or more pictures' };
+
+// The words of the page that depend on what the server's model makes.
+function showServer() {
+  const type = server.type;
+  $('drop-title').textContent = type === 'scene' ? 'Drop a video here' : type === 'object' ? 'Drop a picture here' : 'Drop a video or a picture here';
+  $('drop-text').textContent =
+    type === 'scene' ? 'or click to choose. Each video becomes one 3D scene, and reconstruction starts right away. Several pictures of one place, dropped together, work as well.'
+      : type === 'object' ? 'or click to choose. A picture becomes one 3D object, and the work starts right away. Several pictures of the object, dropped together, go in as one request.'
+        : 'or click to choose. A video becomes a 3D scene, a picture a scene or a 3D object, and the work starts right away. Several pictures dropped together go in as one request.';
+  const list = $('pipelines');
+  list.textContent = '';
+  for (const value of server.pipelines) list.append(new Option(value, value));
+  $('pipeline-hint').textContent = server.pipelines.length
+    ? `This server's model takes: ${server.pipelines.join(', ')}. Empty means its own default.`
+    : "What the server's model calls its resolutions or pipelines. Empty means its own default.";
 }
 
 async function refreshConnection() {
@@ -111,9 +162,11 @@ async function refreshConnection() {
   conn.className = 'conn';
   $('conn-text').textContent = 'checking';
   const state = await probe();
+  server = state.server || NO_SERVER;
+  showServer();
   conn.className = 'conn ' + (state.ok ? 'ok' : 'bad');
   $('conn-text').textContent = state.label;
-  conn.title = state.ok ? `Connected to ${settings.endpoint}` : state.unset ? 'No API endpoint set' : `Cannot reach ${settings.endpoint}`;
+  conn.title = state.ok ? `Connected to ${settings.endpoint}` + (server.type ? `: makes ${MAKES[server.type]}` : '') : state.unset ? 'No API endpoint set' : `Cannot reach ${settings.endpoint}`;
   $('offline').hidden = state.ok;
   $('offline-text').textContent = state.detail;
   $('btn-retry').hidden = !!state.unset;
@@ -133,9 +186,15 @@ function fillSettingsForm(s) {
   form.maxFrames.value = s.maxFrames;
   form.pipeline.value = s.pipeline;
   form.format.value = s.format;
+  form.pictures.value = s.pictures === 'each' ? 'each' : 'together';
   form.confidence.value = s.confidence;
   form.maxPoints.value = s.maxPoints;
   form.cameras.checked = !!s.cameras;
+  form.seed.value = s.seed;
+  form.steps.value = s.steps;
+  form.guidance.value = s.guidance;
+  form.background.value = s.background;
+  form.texture.checked = !!s.texture;
   $('test-result').textContent = '';
   $('test-result').className = 'status';
 }
@@ -147,11 +206,17 @@ function readSettingsForm() {
     model: form.model.value.trim(),
     fps: form.fps.value.trim(),
     maxFrames: form.maxFrames.value.trim(),
-    pipeline: form.pipeline.value,
+    pipeline: form.pipeline.value.trim(),
     format: form.format.value,
+    pictures: form.pictures.value,
     confidence: form.confidence.value.trim(),
     maxPoints: form.maxPoints.value.trim(),
     cameras: form.cameras.checked,
+    seed: form.seed.value.trim(),
+    steps: form.steps.value.trim(),
+    guidance: form.guidance.value.trim(),
+    background: form.background.value,
+    texture: form.texture.checked,
   };
 }
 
@@ -180,7 +245,7 @@ $('btn-test').addEventListener('click', async () => {
   out.textContent = 'Connecting…';
   const state = await probe(readSettingsForm());
   out.className = 'status ' + (state.ok ? 'ok' : 'bad');
-  out.textContent = state.ok ? 'Connected.' : state.unset ? 'Enter an API endpoint first.' : state.detail;
+  out.textContent = state.ok ? 'Connected.' + (state.server.type ? ` Its model makes ${MAKES[state.server.type]}.` : '') : state.unset ? 'Enter an API endpoint first.' : state.detail;
 });
 
 form.addEventListener('submit', (e) => {
@@ -196,11 +261,11 @@ form.addEventListener('submit', (e) => {
   saveSettings(next);
   dlg.close();
   toast('Settings saved');
-  refreshConnection();
-  // videos dropped before there was an endpoint have been waiting for one
+  // what was dropped before there was an endpoint has been waiting for one
   for (const j of jobs) if (j.status === 'error' && j.error === UNREACHED) j.status = 'queued';
   renderQueue();
-  pump();
+  // once the server has said what it makes: that decides which options go with a request
+  refreshConnection().then(pump);
 });
 
 // ───────────────────────────── formatting
@@ -226,22 +291,42 @@ const VIDEO_NAMES = /\.(mp4|m4v|mov|webm|mkv|avi|wmv|mpg|mpeg|ts|3gp)$/i;
 const IMAGE_TYPES = /^image\/(png|jpeg|webp|bmp)$/;
 const IMAGE_NAMES = /\.(png|jpe?g|webp|bmp)$/i;
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // what the server takes
-// a scene from disk is not reconstructed: it is opened in the viewer, to look at or to edit
-const SCENE_NAMES = /\.(glb|ply)$/i;
+// a 3D file from disk is not made anew: it is opened in the viewer, to look at or to edit
+const SCENE_NAMES = /\.(glb|ply|obj)$/i;
 
 // The form fields of a request, as the settings describe it. The video itself
-// (or each of the pictures) is an `image` file part.
-function buildFields() {
+// (or each of the pictures) is an `image` file part. A server ignores the
+// options of the other kind of model, but which kind it is decides what is
+// worth sending, when that is known.
+function buildFields(job) {
   const fields = {};
   if (settings.model) fields.model = settings.model;
-  if (settings.fps !== '') fields.fps = Number(settings.fps);
-  if (settings.maxFrames !== '') fields.max_frames = Number(settings.maxFrames);
   if (settings.pipeline) fields.pipeline = settings.pipeline;
-  if (settings.confidence !== '') fields.confidence = Number(settings.confidence);
-  if (settings.maxPoints !== '') fields.max_points = Number(settings.maxPoints);
-  if (!settings.cameras) fields.cameras = false;
-  if (settings.format !== 'glb') fields.output_format = settings.format;
+  if (requestFormat() !== 'glb') fields.output_format = requestFormat();
+  if (server.type !== 'object') {
+    if (settings.fps !== '' && job.input === 'video') fields.fps = Number(settings.fps);
+    if (settings.maxFrames !== '') fields.max_frames = Number(settings.maxFrames);
+    if (settings.confidence !== '') fields.confidence = Number(settings.confidence);
+    if (settings.maxPoints !== '') fields.max_points = Number(settings.maxPoints);
+    if (!settings.cameras) fields.cameras = false;
+  }
+  if (server.type !== 'scene' && job.input !== 'video') {
+    if (settings.seed !== '') fields.seed = Number(settings.seed);
+    if (settings.steps !== '') fields.steps = Number(settings.steps);
+    if (settings.guidance !== '') fields.guidance = Number(settings.guidance);
+    if (settings.background) fields.background = settings.background;
+    if (!settings.texture) fields.texture = false;
+  }
   return fields;
+}
+
+// the file format asked for: the one in the settings, unless the server says it does not write it
+const requestFormat = () => (server.formats && !server.formats.includes(settings.format) ? 'glb' : settings.format);
+
+// what a file is, by how it begins; `fallback` when that does not say
+function sniffFormat(bytes, fallback) {
+  const head = bytes ? String.fromCharCode(...bytes.subarray(0, 4)) : '';
+  return head === 'glTF' ? 'glb' : head.startsWith('ply') ? 'ply' : fallback;
 }
 
 // base64 -> bytes, for a gateway that answers with OpenAI's images object instead of the file
@@ -252,7 +337,7 @@ function decodeBase64(text) {
   return bytes;
 }
 
-// Sends one video (or one set of pictures) and resolves to { blob, format, info } once the scene has arrived.
+// Sends one video (or one picture, or one set of pictures) and resolves to { blob, format, info } once the result has arrived.
 async function requestScene(job, signal, onProgress) {
   const body = new FormData();
   for (const file of job.files) body.append('image', file, file.name);
@@ -266,7 +351,7 @@ async function requestScene(job, signal, onProgress) {
       if (err && err.error && err.error.message) message = err.error.message;
     } catch {}
     if (res.status === 401 || res.status === 403) message = message.replace(/\.?$/, '.') + ' Check the API key in Settings.';
-    if (res.status === 413) message = 'The server refused the upload as too large. Trim the video, or send fewer pictures.';
+    if (res.status === 413) message = 'The server refused the upload as too large. Trim the video, or send smaller or fewer pictures.';
     throw new Error(message);
   }
 
@@ -283,28 +368,42 @@ async function requestScene(job, signal, onProgress) {
   }
 
   const type = (res.headers.get('content-type') || '').split(';')[0].trim();
+  const count = (name) => Number(res.headers.get(name)) || 0;
+  // a scene server counts points and cameras, a mesh server vertices and triangles
   const info = {
-    points: Number(res.headers.get('x-scene-points')) || 0,
-    cameras: Number(res.headers.get('x-scene-cameras')) || 0,
+    points: count('x-scene-points'),
+    cameras: count('x-scene-cameras'),
     frameSize: res.headers.get('x-scene-frame-size') || '',
+    vertices: count('x-mesh-vertices'),
+    triangles: count('x-mesh-triangles'),
+    seed: res.headers.get('x-seed'),
     cost: res.headers.get('x-gateway-cost-usd'),
   };
   if (type === 'application/json') {
     const data = JSON.parse(await new Blob(chunks).text());
     const b64 = data && data.data && data.data[0] && data.data[0].b64_json;
-    if (!b64) throw new Error('The server answered with JSON that holds no scene (data[0].b64_json).');
-    const scene = data.scene || {};
+    if (!b64) throw new Error('The server answered with JSON that holds no 3D file (data[0].b64_json).');
+    const scene = data.scene || {}, mesh = data.mesh || {};
+    const bytes = decodeBase64(b64);
     return {
-      blob: new Blob([decodeBase64(b64)]),
-      format: data.output_format || job.format,
-      info: { ...info, points: scene.points || 0, cameras: scene.frames || 0, frameSize: scene.frame_width ? `${scene.frame_width}x${scene.frame_height}` : '' },
+      blob: new Blob([bytes]),
+      format: sniffFormat(bytes, data.output_format || job.format),
+      info: {
+        ...info,
+        points: scene.points || 0,
+        cameras: scene.frames || 0,
+        frameSize: scene.frame_width ? `${scene.frame_width}x${scene.frame_height}` : '',
+        vertices: mesh.vertices || 0,
+        triangles: mesh.triangles || 0,
+        seed: mesh.seed !== undefined ? String(mesh.seed) : info.seed,
+      },
     };
   }
-  const format = type === 'model/gltf-binary' ? 'glb' : job.format;
+  const format = type === 'model/gltf-binary' ? 'glb' : sniffFormat(chunks[0], job.format);
   return { blob: new Blob(chunks, { type: type || 'application/octet-stream' }), format, info };
 }
 
-// ───────────────────────────── the queue: one video, one scene, one at a time
+// ───────────────────────────── the queue: one video or picture, one result, one at a time
 
 const UNREACHED = 'Could not reach the server.';
 
@@ -315,7 +414,10 @@ function setBusy(on) {
   else Chase.stop();
 }
 
-const jobs = []; // { id, files, name, thumb, stem, status, error, fields, endpoint, format, result, took }
+const jobs = []; // { id, files, input: 'video' | 'pictures', name, thumb, stem, status, error, fields, endpoint, format, result, counted, took }
+
+// what is being done to a job, in a word: a scene is reconstructed, an object generated
+const doing = (job) => (job.input === 'video' || job.files.length > 1 || server.type === 'scene' ? 'Reconstructing' : server.type === 'object' ? 'Generating' : 'Working on');
 let nextId = 1;
 let running = null; // { job, controller, t0, timer }
 let shownId = 0;
@@ -344,14 +446,14 @@ function renderQueue() {
     const state = document.createElement('div');
     state.className = 'q-state';
     if (job.status === 'queued') state.textContent = 'waiting';
-    else if (job.status === 'running') state.textContent = 'reconstructing…';
+    else if (job.status === 'running') state.textContent = doing(job).toLowerCase().replace(' on', '') + '…';
     else if (job.status === 'stopped') state.textContent = 'stopped';
     else if (job.status === 'error') {
       state.textContent = job.error;
       state.classList.add('bad');
     } else {
-      const r = job.result;
-      state.textContent = [r.info.points ? fmtCount(r.info.points) + ' points' : '', r.info.cameras ? r.info.cameras + ' frames' : '', fmtBytes(r.blob.size), job.local ? 'opened from disk' : fmtSeconds(job.took)].filter(Boolean).join(' · ');
+      const r = job.result, c = counts(job);
+      state.textContent = [c.points ? fmtCount(c.points) + ' points' : '', c.cameras ? c.cameras + ' frames' : '', c.triangles ? fmtCount(c.triangles) + ' triangles' : '', fmtBytes(r.blob.size), job.local ? 'opened from disk' : fmtSeconds(job.took)].filter(Boolean).join(' · ');
       state.classList.add('ok');
     }
     text.append(name, state);
@@ -366,13 +468,24 @@ function renderQueue() {
       b.addEventListener('click', fn);
       btns.append(b);
     };
-    if (job.status === 'done' && job.id !== shownId) button('View', 'Show this scene in the viewer', () => showJob(job));
+    if (job.status === 'done' && job.id !== shownId) button('View', 'Show it in the viewer', () => showJob(job));
     if (job.status === 'error' || job.status === 'stopped') button('Retry', 'Send it again', () => retryJob(job));
     if (job.status !== 'running') button('✕', 'Remove', () => removeJob(job));
 
     li.append(img, text, btns);
     list.append(li);
   }
+}
+
+// What a finished job holds, as the server said it or, failing that, as the viewer counted it.
+function counts(job) {
+  const info = job.result.info, seen = job.counted || {};
+  return {
+    points: info.points || seen.points || 0,
+    cameras: info.cameras || seen.cameras || 0,
+    vertices: info.vertices || seen.vertices || 0,
+    triangles: info.triangles || seen.triangles || 0,
+  };
 }
 
 // A frame of the video for the list, once the browser has decoded one; the logo until then
@@ -418,8 +531,8 @@ function addFiles(files) {
         id: nextId++,
         files: [file],
         name: file.name,
-        thumb: 'logo.svg',
-        stem: file.name.replace(/\.[^.]+$/, '') || 'scene',
+        thumb: 'logo.png',
+        stem: file.name.replace(/\.[^.]+$/, '') || 'result',
         status: 'done',
         local: true,
         format,
@@ -437,14 +550,15 @@ function addFiles(files) {
       continue;
     }
     if (!VIDEO_TYPES.test(file.type) && !VIDEO_NAMES.test(file.name)) {
-      skipped = `${file.name || 'That file'} is not a video, nor a picture (PNG, JPEG, WebP, BMP), nor a .glb or .ply scene.`;
+      skipped = `${file.name || 'That file'} is not a video, nor a picture (PNG, JPEG, WebP, BMP), nor a .glb, .ply or .obj file.`;
       continue;
     }
     const job = {
       id: nextId++,
       files: [file],
+      input: 'video',
       name: file.name,
-      thumb: 'logo.svg',
+      thumb: 'logo.png',
       stem: file.name.replace(/\.[^.]+$/, '') || 'scene',
       status: 'queued',
     };
@@ -452,20 +566,26 @@ function addFiles(files) {
     videoThumb(job);
     added++;
   }
-  // pictures that arrive together are views of one place: one scene
+  // Pictures that arrive together belong together - views of one place, or of
+  // one object - and go in as one request, for one result. The settings can
+  // say otherwise: then each is a request of its own.
   if (pictures.length) {
     pictures.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-    const stem = pictures[0].name.replace(/\.[^.]+$/, '') || 'scene';
-    jobs.push({
-      id: nextId++,
-      files: pictures,
-      name: pictures.length === 1 ? pictures[0].name : `${pictures.length} pictures: ${pictures[0].name} …`,
-      thumb: URL.createObjectURL(pictures[0]),
-      ownThumb: true,
-      stem: pictures.length === 1 ? stem : stem + '-scene',
-      status: 'queued',
-    });
-    added++;
+    const each = settings.pictures === 'each';
+    for (const group of each ? pictures.map((picture) => [picture]) : [pictures]) {
+      const stem = group[0].name.replace(/\.[^.]+$/, '') || 'result';
+      jobs.push({
+        id: nextId++,
+        files: group,
+        input: 'pictures',
+        name: group.length === 1 ? group[0].name : `${group.length} pictures: ${group[0].name} …`,
+        thumb: URL.createObjectURL(group[0]),
+        ownThumb: true,
+        stem: group.length === 1 ? stem : stem + '-' + group.length,
+        status: 'queued',
+      });
+      added++;
+    }
   }
   if (skipped) setStatus(skipped, 'bad');
   else if (added || opened) setStatus('');
@@ -498,20 +618,27 @@ function retryJob(job) {
   pump();
 }
 
-// Starts the next waiting video, if nothing is being reconstructed.
+// Starts the next waiting job, if nothing is being worked on.
 async function pump() {
   if (running) return;
   const job = jobs.find((j) => j.status === 'queued');
   if (!job) return;
 
   if (!settings.endpoint) {
-    setStatus('Set the API endpoint first: your videos wait here until then.', 'bad');
+    setStatus('Set the API endpoint first: your files wait here until then.', 'bad');
     openSettings();
     return;
   }
-  job.fields = buildFields();
+  if (job.input === 'video' && server.type === 'object') {
+    job.status = 'error';
+    job.error = "The server's model makes 3D objects from pictures: it does not take a video.";
+    setStatus(job.error, 'bad');
+    renderQueue();
+    return pump();
+  }
+  job.fields = buildFields(job);
   job.endpoint = settings.endpoint;
-  job.format = settings.format;
+  job.format = requestFormat();
   job.status = 'running';
 
   const controller = new AbortController();
@@ -523,16 +650,16 @@ async function pump() {
   $('stage-empty').hidden = true;
   setBusy(true);
   $('busy-bar').className = 'bar';
-  $('busy-text').textContent = `Reconstructing ${job.name}…`;
-  $('busy-hint').textContent = waiting ? `${waiting} more waiting` : `${fmtBytes(bytes)} sent. The scene arrives in one piece when it is done.`;
+  $('busy-text').textContent = `${doing(job)} ${job.name}…`;
+  $('busy-hint').textContent = waiting ? `${waiting} more waiting` : `${fmtBytes(bytes)} sent. The result arrives in one piece when it is done.`;
   $('busy-time').textContent = '0:00';
   running.timer = setInterval(() => ($('busy-time').textContent = fmtClock(performance.now() - t0)), 500);
-  setStatus('Reconstructing…', 'spin');
+  setStatus(doing(job).replace(' on', '') + '…', 'spin');
   renderQueue();
 
   try {
     const result = await requestScene(job, controller.signal, (received, total) => {
-      $('busy-text').textContent = total ? `Receiving the scene… ${fmtBytes(received)} of ${fmtBytes(total)}` : `Receiving the scene… ${fmtBytes(received)}`;
+      $('busy-text').textContent = total ? `Receiving the result… ${fmtBytes(received)} of ${fmtBytes(total)}` : `Receiving the result… ${fmtBytes(received)}`;
       if (total) {
         $('busy-bar').className = 'bar known';
         $('busy-bar').firstElementChild.style.width = Math.round((received / total) * 100) + '%';
@@ -549,7 +676,7 @@ async function pump() {
     stopRunning();
     if (e.name === 'AbortError') {
       job.status = 'stopped';
-      setStatus('Stopped waiting. The server still finishes the scene it started before it takes the next video.');
+      setStatus('Stopped waiting. The server still finishes what it started before it takes the next request.');
     } else if (e instanceof TypeError) {
       // fetch() itself failed: the request never got an answer
       job.status = 'error';
@@ -563,7 +690,7 @@ async function pump() {
     }
   }
   renderQueue();
-  // a server that cannot be reached will not take the next video either
+  // a server that cannot be reached will not take the next one either
   if (job.status === 'done' || (job.status === 'error' && job.error !== UNREACHED)) pump();
 }
 
@@ -579,7 +706,7 @@ function stopRunning() {
 
 $('btn-stop').addEventListener('click', () => {
   if (!running) return;
-  // Stop means stop: the videos still waiting are not sent either
+  // Stop means stop: what is still waiting is not sent either
   for (const j of jobs) if (j.status === 'queued') j.status = 'stopped';
   running.controller.abort();
 });
@@ -602,7 +729,7 @@ drop.addEventListener('drop', (e) => {
   e.preventDefault();
   addFiles([...e.dataTransfer.files]);
 });
-// a video dropped beside the box should not replace the page
+// a file dropped beside the box should not replace the page
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', (e) => {
   if (!e.defaultPrevented) {
@@ -634,6 +761,7 @@ async function getViewer() {
   viewer.setAutoRotate(pressed('tog-rotate'));
   viewer.setRoute(pressed('tog-route'));
   viewer.setClay(pressed('tog-clay'));
+  viewer.setWireframe(pressed('tog-wire'));
   viewer.setPointSize(pointSize());
   // the flight ends by itself, or when the scene is taken hold of
   viewer.onFlight = (on) => {
@@ -664,18 +792,42 @@ function showMeta(items) {
   }
 }
 
-// The motion route is the cameras: a scene without them has none to show, and two make a flight.
+// The motion route is the cameras: a result without them has none to show, and two make a flight.
 function showRouteState(cameras) {
   $('tog-route').disabled = !cameras;
   $('tog-fly').disabled = cameras < 2;
   $('tog-route').title = cameras
     ? 'The way the camera went: a line from the first frame (red) to the last (violet), with each frame\'s camera on it'
-    : 'This scene holds no cameras, so there is no motion route to show. Edit can draw one.';
+    : 'There are no cameras in this file, so there is no motion route to show. Edit can draw one.';
+}
+
+// The buttons under the viewer that depend on what is in it: a mesh has triangles to show, points have a size.
+function syncViewbar() {
+  const mesh = !!viewer && !!viewer.solid && !viewer.asPoints;
+  $('tog-wire').hidden = !mesh;
+  $('view-size').closest('label').hidden = mesh;
+  $('tog-clay').title = mesh ? 'The shape alone, in plain grey, without its colours' : 'The points without their colours, darker with distance';
+}
+
+function showJobMeta(job) {
+  const r = job.result, c = counts(job);
+  const items = [];
+  if (c.points) items.push(['points', fmtCount(c.points)]);
+  if (c.cameras) items.push(['frames', String(c.cameras)]);
+  if (r.info.frameSize) items.push(['seen at', r.info.frameSize.replace('x', ' × ')]);
+  if (c.triangles) items.push(['triangles', fmtCount(c.triangles)]);
+  if (c.vertices) items.push(['vertices', fmtCount(c.vertices)]);
+  if (r.info.seed !== null && r.info.seed !== undefined) items.push(['seed', String(r.info.seed)]);
+  items.push(['size', fmtBytes(r.blob.size)]);
+  if (!job.local) items.push(['took', fmtSeconds(job.took)]);
+  if (r.info.cost !== null && r.info.cost !== undefined) items.push(['cost', '$' + r.info.cost]);
+  showMeta(items);
 }
 
 async function showJob(job) {
   const r = job.result;
   keepEdits();
+  askReset(false);
   setEditStatus('');
   shownId = job.id;
   renderQueue();
@@ -686,48 +838,45 @@ async function showJob(job) {
   $('out').hidden = false;
   $('stage-empty').hidden = true;
   $('out').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-
-  const meta = (counted) => {
-    const points = r.info.points || (counted && counted.points) || 0;
-    const cameras = r.info.cameras || (counted && counted.cameras) || 0;
-    const items = [];
-    if (points) items.push(['points', fmtCount(points)]);
-    if (cameras) items.push(['frames', String(cameras)]);
-    if (r.info.frameSize) items.push(['seen at', r.info.frameSize.replace('x', ' × ')]);
-    items.push(['size', fmtBytes(r.blob.size)]);
-    if (!job.local) items.push(['took', fmtSeconds(job.took)]);
-    if (r.info.cost !== null && r.info.cost !== undefined) items.push(['cost', '$' + r.info.cost]);
-    showMeta(items);
-  };
-  meta(null);
+  showJobMeta(job);
 
   if (viewerFailed) return;
   const busy = !running;
   if (busy) {
     setBusy(true);
     $('busy-time').textContent = '';
-    $('busy-text').textContent = 'Opening the scene…';
+    $('busy-text').textContent = 'Opening it…';
     $('busy-hint').textContent = '';
     $('busy-bar').className = 'bar';
   }
   try {
-    const v = await getViewer();
-    // a scene that was edited comes back as it was left
-    const counted = job.edited ? await v.show(await job.edited.arrayBuffer(), 'glb') : await v.show(await r.blob.arrayBuffer(), r.format);
-    if (shownId === job.id) {
-      if (!job.edited) meta(counted);
-      showRouteState(counted.cameras);
-      if (editing) await getEditor();
-    }
+    await openShown(job);
   } catch (e) {
     console.error(e);
-    // the scene is fine either way: it can still be downloaded
+    // the file is fine either way: it can still be downloaded
     const hint = location.protocol === 'file:' ? 'The 3D preview needs this page served over http(s): run "python -m http.server" in its folder. ' : 'The 3D preview could not start in this browser (WebGL is needed). ';
     if (!viewer) viewerFailed = hint;
-    setStatus((viewer ? 'This scene could not be displayed. ' : hint) + 'The download works regardless.', 'bad');
+    setStatus((viewer ? 'This file could not be displayed. ' : hint) + 'The download works regardless.', 'bad');
   } finally {
     if (busy && !running) setBusy(false);
   }
+}
+
+// Puts the file of a job into the viewer - as it was left, if it was edited -
+// and, while the Edit panel is open, into the editor.
+async function openShown(job) {
+  const r = job.result;
+  const v = await getViewer();
+  const counted = job.edited ? await v.show(await job.edited.arrayBuffer(), 'glb') : await v.show(await r.blob.arrayBuffer(), r.format);
+  if (shownId !== job.id) return;
+  if (!job.edited) {
+    job.counted = counted;
+    showJobMeta(job);
+    renderQueue();
+  }
+  showRouteState(counted.cameras);
+  if (editing) await getEditor();
+  syncViewbar();
 }
 
 function toggle(id, apply) {
@@ -740,6 +889,7 @@ function toggle(id, apply) {
 toggle('tog-rotate', (v, on) => v.setAutoRotate(on));
 toggle('tog-route', (v, on) => v.setRoute(on));
 toggle('tog-clay', (v, on) => v.setClay(on));
+toggle('tog-wire', (v, on) => v.setWireframe(on));
 $('tog-fly').addEventListener('click', () => {
   if (!viewer) return;
   if (viewer.flight) viewer.stopRoute();
@@ -779,8 +929,9 @@ let angleEpoch = -1; // the editor's, as the angle sliders last saw it
 function showEditState(state) {
   const none = !state.selected;
   $('ed-hint').textContent =
-    `${state.points.toLocaleString()} points. ` +
-    (none ? 'Nothing selected: Colour, Clean up and Surface work on the whole scene.' : `${state.selected.toLocaleString()} selected: Region, Clean up and Surface work on them.`);
+    // the editor works on points: a mesh is edited as the points sampled from its surface
+    `${state.points.toLocaleString()} points${viewer && viewer.solid ? ', sampled from the mesh to edit it (Download still gives the mesh as it arrived)' : ''}. ` +
+    (none ? 'Nothing selected: Colour, Clean up and Surface work on all of them.' : `${state.selected.toLocaleString()} selected: Region, Clean up and Surface work on them.`);
   $('ed-crop').disabled = $('ed-delete').disabled = $('ed-grow').disabled = none;
 
   // the route and the camera picked from it
@@ -809,9 +960,10 @@ function showEditState(state) {
   $('ed-reset').disabled = !state.dirty && !(job && job.edited);
 }
 
-// The editor, holding the scene the viewer shows; null when there is none.
+// The editor, holding what the viewer shows; null when there is nothing.
+// A mesh is shown as points from here on: those are what the editor changes.
 async function getEditor() {
-  if (!viewer || !viewer.cloud) return null;
+  if (!viewer || !viewer.model) return null;
   if (!editor) {
     const { Editor } = await import('./editor.js');
     if (!editor) editor = new Editor(viewer, showEditState);
@@ -820,7 +972,9 @@ async function getEditor() {
     editor.visibleOnly = $('ed-visible').checked;
     viewer.insetOn = $('ed-cam-inset').checked;
   }
-  if (!viewer.cloud) return null;
+  if (!viewer.model) return null;
+  if (viewer.solid && !viewer.setAsPoints(true)) return null;
+  syncViewbar();
   if (!editor.active) {
     if (!editor.open()) return null;
     setTool(currentTool());
@@ -828,7 +982,7 @@ async function getEditor() {
   return editor;
 }
 
-// Before another scene takes the viewer: the edits made to this one stay with it.
+// Before something else takes the viewer: the edits made to this one stay with it.
 function keepEdits() {
   const job = shownJob();
   if (job && editor && editor.active && editor.dirty) job.edited = editor.exportBlob();
@@ -838,10 +992,11 @@ function keepEdits() {
 async function edit(label, fn) {
   if (editBusy) return;
   editBusy = true;
+  askReset(false);
   try {
     const ed = await getEditor();
     if (!ed) {
-      setEditStatus('There is no scene in the viewer to edit.', 'bad');
+      setEditStatus('There is nothing in the viewer to edit.', 'bad');
       return;
     }
     if (label) {
@@ -852,7 +1007,7 @@ async function edit(label, fn) {
     if (said !== undefined) setEditStatus(said, 'ok');
   } catch (e) {
     console.error(e);
-    setEditStatus(e instanceof RangeError ? 'Not enough memory for that on this scene.' : 'That did not work: ' + e.message, 'bad');
+    setEditStatus(e instanceof RangeError ? 'Not enough memory for that here.' : 'That did not work: ' + e.message, 'bad');
   } finally {
     editBusy = false;
   }
@@ -902,15 +1057,20 @@ $('tog-edit').addEventListener('click', async () => {
   $('editor').hidden = !editing;
   if (!editing) {
     // the edits stay; only the selecting stops, and no camera is held
+    askReset(false);
     setTool('orbit');
     if (editor && editor.active) editor.selectCamera(-1);
+    // a mesh that was only looked at as points is a mesh again
+    const job = shownJob();
+    if (viewer && viewer.solid && !(editor && editor.active && editor.dirty) && !(job && job.edited)) viewer.setAsPoints(false);
+    syncViewbar();
     return;
   }
   if (viewerFailed) {
     setEditStatus('The editor needs the 3D preview, which could not start in this browser.', 'bad');
     return;
   }
-  setEditStatus('Preparing the scene…', 'spin');
+  setEditStatus('Preparing…', 'spin');
   await edit('', () => '');
   $('editor').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 });
@@ -996,9 +1156,9 @@ $$('#editor [data-mesh]').forEach((b) =>
   b.addEventListener('click', () =>
     edit('Writing the file…', (ed) => {
       const blob = ed.meshBlob(b.dataset.mesh);
-      if (!blob) return 'Convert the scene to a mesh first.';
+      if (!blob) return 'Convert the points to a mesh first.';
       const job = shownJob();
-      const name = saveBlob(blob, `${job ? job.stem : 'scene'}-asset.${b.dataset.mesh}`);
+      const name = saveBlob(blob, `${job ? job.stem : 'result'}-asset.${b.dataset.mesh}`);
       return `Saved ${name}, ${fmtBytes(blob.size)}.`;
     })
   )
@@ -1006,19 +1166,69 @@ $$('#editor [data-mesh]').forEach((b) =>
 
 $('ed-undo').addEventListener('click', () => edit('', (ed) => (ed.undo(), 'Undone.')));
 $('ed-redo').addEventListener('click', () => edit('', (ed) => (ed.redo(), 'Redone.')));
+
+// ─── Reset: every edit discarded. It cannot be undone, so it asks first - in
+// the panel itself, with no window popping up: a confirm() box stops the page,
+// and throws the viewer out of full screen.
+function askReset(on) {
+  const ask = $('ed-reset-ask'), button = $('ed-reset');
+  if (ask.hidden === !on) return;
+  const held = ask.contains(document.activeElement);
+  ask.hidden = !on;
+  button.hidden = on;
+  button.setAttribute('aria-expanded', String(on));
+  clearTimeout(askReset.timer);
+  if (on) {
+    $('ed-reset-no').focus(); // the answer that loses nothing is the one under Enter
+    askReset.timer = setTimeout(() => askReset(false), 20000);
+  } else if (held && !button.disabled) button.focus();
+}
 $('ed-reset').addEventListener('click', () => {
+  if (shownJob() && !editBusy) askReset(true);
+});
+$('ed-reset-no').addEventListener('click', () => askReset(false));
+$('ed-reset-ask').addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  e.stopPropagation();
+  askReset(false);
+});
+$('ed-reset-yes').addEventListener('click', async () => {
   const job = shownJob();
-  if (!job || editBusy || !confirm('Discard every edit and go back to the scene as it was?')) return;
-  job.edited = null;
-  if (editor) editor.dirty = false;
-  showJob(job).then(() => setEditStatus('Back to the original.', 'ok'));
+  askReset(false);
+  if (!job || editBusy || !viewer) return;
+  editBusy = true;
+  $('editor').classList.add('busy');
+  setEditStatus('Going back to the original…', 'spin');
+  try {
+    await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0))); // let the line show
+    viewer.stopRoute();
+    // the file comes back where it stood, so the view can stay where it is -
+    // unless what was in the viewer was an earlier, cut-down version of it
+    const view = job.edited ? null : { position: viewer.camera.position.clone(), target: viewer.controls.target.clone() };
+    job.edited = null;
+    if (editor) editor.dirty = false; // nothing of it is to be kept
+    await openShown(job);
+    if (view && shownId === job.id) {
+      viewer.camera.position.copy(view.position);
+      viewer.controls.target.copy(view.target);
+      viewer.controls.update();
+      viewer.dirty = true;
+    }
+    setEditStatus('Every edit discarded: this is the result as it arrived.', 'ok');
+  } catch (e) {
+    console.error(e);
+    setEditStatus('Could not go back to the original: ' + e.message, 'bad');
+  } finally {
+    editBusy = false;
+    $('editor').classList.remove('busy');
+  }
 });
 
 $('ed-save').addEventListener('click', () =>
   edit('Writing the file…', (ed) => {
     const job = shownJob();
     const blob = ed.exportBlob();
-    const name = saveBlob(blob, `${job ? job.stem : 'scene'}-edited.glb`);
+    const name = saveBlob(blob, `${job ? job.stem : 'result'}-edited.glb`);
     return `Saved ${name}, ${fmtBytes(blob.size)}.`;
   })
 );
@@ -1046,7 +1256,7 @@ document.addEventListener('keydown', (e) => {
 // ───────────────────────────── expand, full screen
 
 // Expand: the viewer takes the page's width. Full screen: the viewer and its buttons take the screen,
-// so a scene can be turned, flown through and edited there.
+// so what is in it can be turned, flown through and edited there.
 const playOut = $('play-out');
 
 $('btn-expand').addEventListener('click', () => {
@@ -1100,8 +1310,9 @@ $('btn-theme').addEventListener('click', () => {
   const dark = root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   root.dataset.theme = dark ? 'light' : 'dark';
   try {
-    localStorage.setItem('video-to-3d-theme', root.dataset.theme);
+    localStorage.setItem('anything-to-3d-theme', root.dataset.theme);
   } catch {}
 });
 
+showServer();
 refreshConnection();

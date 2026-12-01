@@ -1,4 +1,4 @@
-/* video-to-3d — site styles. No external fonts or assets. */
+/* anything-to-3d — site styles. No external fonts or assets. */
 
 :root {
   --bg: #fafaf9;
@@ -218,6 +218,12 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 0;
 .cam-inset::after { content: attr(data-label); position: absolute; left: 0; top: 0; padding: 2px 7px; font: 11px var(--mono); color: #111; background: #fff; border-bottom-right-radius: 3px; }
 .ed-hint { margin: 0; font-size: 13px; color: var(--muted); }
 .ed-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+/* Reset asks in place, in the panel: no window pops up over the viewer (or throws it out of full screen) */
+.ed-ask { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 3px 4px 3px 11px; border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line)); border-radius: 10px; background: color-mix(in srgb, var(--bad) 7%, var(--surface)); font-size: 13.5px; }
+.tog-danger { border-color: var(--bad); color: var(--bad); font-weight: 600; }
+.tog-danger:hover { background: var(--bad); color: var(--surface); }
+.editor.busy { cursor: progress; }
+.editor.busy .ed-row, .editor.busy .ed-foot { pointer-events: none; opacity: .6; }
 .editor > .status { margin: 0; font-size: 13.5px; }
 .editor > .status:empty { display: none; }
 .stage.selecting canvas, .stage.selecting canvas:active { cursor: crosshair; }
@@ -242,6 +248,8 @@ dialog::backdrop { background: rgba(10, 10, 12, .5); backdrop-filter: blur(2px);
 .chip { font: 12.5px var(--mono); color: var(--accent); background: var(--accent-soft); border: 1px solid transparent; border-radius: 999px; padding: 2px 10px; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
 .chip:hover { border-color: var(--accent); }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.more + .more { margin-top: 10px; }
+.more[open] summary { margin-bottom: 2px; }
 .more { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 .more summary { cursor: pointer; font-size: 14px; font-weight: 600; }
 #settings-form .check { margin-top: 16px; }

@@ -1,5 +1,6 @@
-// video-to-3d — the scene editor. An ES module, imported by script.js the first
-// time "Edit" is opened. It takes over the point cloud in the viewer, selects
+// anything-to-3d — the editor. An ES module, imported by script.js the first
+// time "Edit" is opened. It takes over the point cloud in the viewer (an object
+// that came as a mesh is turned into points for it, sampled from its surface), selects
 // parts of it with the pointer, crops, deletes, recolours and cleans it, says
 // what its surfaces are made of, moves, adds and removes the cameras of the
 // motion route, turns the points into a triangle mesh, and writes the scene
@@ -66,7 +67,7 @@ function selectSimilar(data, grid, sel, seed, tolerance, value) {
 // Points that are made of something go into a mesh of their own, "points_metal"
 // with the material "surface:metal", which is how the viewer knows them again.
 // Returns the parts of the file, for new Blob(parts, { type: 'model/gltf-binary' }).
-export function writeSceneGlb(data, cameras, { generator = 'video-to-3d editor' } = {}) {
+export function writeSceneGlb(data, cameras, { generator = 'anything-to-3d editor' } = {}) {
   const p = data.position, n = p.length / 3, made = data.material;
   const lut = linear16();
   const counts = new Uint32Array(MATERIALS.length);
@@ -216,6 +217,8 @@ export class Editor {
   // Takes over the scene the viewer is showing.
   open() {
     const viewer = this.viewer;
+    // an object that came as a mesh is edited as points
+    if (viewer.solid && !viewer.setAsPoints(true)) return false;
     if (!viewer.cloud || !viewer.data) return false;
     if (viewer.cloud === this.cloud) return true;
     this.cloud = viewer.cloud;
@@ -686,7 +689,7 @@ export class Editor {
 
   remove() {
     if (!this.selected) return 'Select the part to delete first.';
-    if (this.selected === this.count) return 'That would delete the whole scene.';
+    if (this.selected === this.count) return 'That would delete everything.';
     this.remember(KEYS, false);
     const sel = this.sel;
     const removed = this.keepPoints((i) => sel[i] === 0);
@@ -708,7 +711,7 @@ export class Editor {
       c[i * 3 + 2] = b;
     }
     this.refresh('color');
-    return this.selected ? 'Coloured the selection.' : 'Coloured the whole scene.';
+    return this.selected ? 'Coloured the selection.' : 'Coloured all of it.';
   }
 
   // amount: -1 to 1; makes the picture's colours lighter or darker
@@ -780,7 +783,7 @@ export class Editor {
 
   // ───────────── what the surface is made of
 
-  // m: a number into MATERIALS; 0 gives the points back the colours they were filmed with
+  // m: a number into MATERIALS; 0 gives the points back their own colours, with no light on them
   applyMaterial(m) {
     const material = MATERIALS[m];
     if (!material) return 'No such material.';
@@ -789,8 +792,8 @@ export class Editor {
     for (let i = 0, n = this.count; i < n; i++) if (!scope || scope[i]) made[i] = m;
     if (m) this.viewer.needNormals();
     this.refresh(MAT);
-    const what = this.selected ? 'The selection' : 'The whole scene';
-    return m ? `${what} is now ${material.label.toLowerCase()}.` : `${what} is as filmed again.`;
+    const what = this.selected ? 'The selection' : 'All of it';
+    return m ? `${what} is now ${material.label.toLowerCase()}.` : `${what} has its own colours again, unlit.`;
   }
 
   // ───────────── the motion route and its cameras
