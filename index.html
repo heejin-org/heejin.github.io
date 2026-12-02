@@ -70,7 +70,7 @@
       <ul class="tips">
         <li><strong>Video to 3D:</strong> film one place while moving through it or around it. A short clip is plenty; several pictures of the place, dropped together, work as well.</li>
         <li><strong>Image to 3D:</strong> one object, all of it in view, on a calm background. With a model that takes several views, drop the pictures of it together.</li>
-        <li>The result can be changed after it arrives: press <strong>Edit</strong> under the viewer to cut it, give its surfaces a material, draw a camera route or turn points into a mesh. A <code>.glb</code>, <code>.ply</code> or <code>.obj</code> dropped here opens too.</li>
+        <li>The result can be changed after it arrives: press <strong>Edit</strong> under the viewer to cut it, move its parts, give its surfaces a material, draw a camera route or turn points into a mesh. A <code>.glb</code>, <code>.ply</code> or <code>.obj</code> dropped here opens too, and two or more <code>.glb</code> files dropped together are merged into one scene, to edit and save as one new <code>.glb</code>.</li>
       </ul>
     </div>
 
@@ -109,6 +109,7 @@
           <button class="tog" type="button" id="tog-clay" aria-pressed="false" title="The shape alone, without its colours">Shape only</button>
           <button class="tog" type="button" id="tog-wire" aria-pressed="false" title="The triangles the mesh is made of" hidden>Wireframe</button>
           <button class="tog" type="button" id="btn-reset-view">Reset view</button>
+          <button class="tog" type="button" id="tog-row" aria-pressed="true" title="The merged files beside one another, each at the same size. Off: every file where its own coordinates put it, for the pieces of one scene. Edits belong to the arrangement they were made in: Reset them to change it." hidden>Side by side</button>
           <button class="tog" type="button" id="tog-edit" aria-pressed="false" aria-controls="editor">Edit</button>
           <label class="ed-opt view-opt" title="How large the points are drawn">points <input type="range" id="view-size" min="-10" max="10" value="0" aria-label="Point size"></label>
           <span class="spacer"></span>
@@ -122,6 +123,7 @@
               <button class="tog" type="button" data-tool="brush" aria-pressed="false" title="Paint over the part to select">Brush</button>
               <button class="tog" type="button" data-tool="box" aria-pressed="false" title="Drag a rectangle around the part to select">Box</button>
               <button class="tog" type="button" data-tool="wand" aria-pressed="false" title="Click a colour: selects the connected area of that colour">Wand</button>
+              <button class="tog" type="button" data-tool="object" aria-pressed="false" title="Click an object: selects all of it, as far as its points hang together. Then drag to move it, Shift-drag to turn it, Shift and the wheel to resize it">Object</button>
               <label class="ed-opt" id="ed-brush-opt" hidden>size <input type="range" id="ed-brush" min="4" max="90" value="24"></label>
               <label class="ed-opt" id="ed-box-opt" hidden><input type="checkbox" id="ed-visible" checked> front side only</label>
               <label class="ed-opt" id="ed-wand-opt" hidden>tolerance <input type="range" id="ed-tolerance" min="2" max="100" value="20"></label>
@@ -135,6 +137,10 @@
           <div class="ed-row">
             <span class="ed-label">Region</span>
             <div class="ed-tools">
+              <button class="tog" type="button" data-tool="move" aria-pressed="false" title="Drag the selected part to another place">Move selection</button>
+              <button class="tog" type="button" data-tool="turn" aria-pressed="false" title="Drag to turn the selected part about its middle">Turn selection</button>
+              <label class="ed-opt" id="ed-move-opt" title="Make the selected part smaller or larger. Shift and the mouse wheel over the scene do the same">size <input type="range" id="ed-size" min="-100" max="100" value="0" disabled aria-label="Size of the selected part"></label>
+              <span class="ed-break"></span>
               <button class="tog" type="button" id="ed-crop" title="Keep the selected part, remove the rest">Crop to selection</button>
               <button class="tog" type="button" id="ed-delete" title="Remove the selected part">Delete selection</button>
               <span class="ed-break"></span>
@@ -292,7 +298,7 @@
 
     <label class="field-label" for="set-pictures">Several pictures dropped together</label>
     <select id="set-pictures" name="pictures">
-      <option value="together">belong together: one request, one result of them all</option>
+      <option value="together">belong together: one request, one result of them all (if the model takes several)</option>
       <option value="each">are separate: one request and one result each</option>
     </select>
 
@@ -355,6 +361,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="chase.js?v=6"></script>
-<script src="script.js?v=6"></script>
+<script src="script.js?v=11"></script>
 </body>
 </html>

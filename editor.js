@@ -2,6 +2,7 @@
 // time "Edit" is opened. It takes over the point cloud in the viewer (an object
 // that came as a mesh is turned into points for it, sampled from its surface), selects
 // parts of it with the pointer, crops, deletes, recolours and cleans it, says
+// moves, turns and resizes the selected part, says
 // what its surfaces are made of, moves, adds and removes the cameras of the
 // motion route, turns the points into a triangle mesh, and writes the scene
 // out as a new .glb with the cameras (the motion route) still in it.
@@ -59,6 +60,27 @@ function selectSimilar(data, grid, sel, seed, tolerance, value) {
       if (any) queue.push(other); // the colour goes on from here
     });
   }
+}
+
+// The object tool: from `seed` outwards through neighbouring points, as far
+// as there are any - all of what hangs together, whatever its colours.
+// Returns how many points that is.
+function selectIsland(grid, sel, seed, value) {
+  const seen = new Uint8Array(grid.start.length - 1);
+  const stack = [grid.cellOf[seed]];
+  seen[stack[0]] = 1;
+  let count = 0;
+  while (stack.length) {
+    const cell = stack.pop();
+    for (let k = grid.start[cell]; k < grid.start[cell + 1]; k++) sel[grid.order[k]] = value;
+    count += grid.start[cell + 1] - grid.start[cell];
+    around(grid, cell, (other) => {
+      if (seen[other] || grid.start[other + 1] === grid.start[other]) return;
+      seen[other] = 1;
+      stack.push(other);
+    });
+  }
+  return count;
 }
 
 // The scene as a binary glTF 2.0 file, laid out like the server's: the points
@@ -188,6 +210,8 @@ export class Editor {
     this.angles = null; // the camera as it was when the angle sliders stood at zero
     this.angleEpoch = 0; // counts up whenever those sliders have to go back to zero
     this.adjusting = false;
+    this.moving = null; // the selection while it is being moved: see beginMove()
+    this.say = () => {}; // a line for the status, from where the pointer is at work
 
     this.ring = document.createElement('div');
     this.ring.className = 'ed-ring';
@@ -207,6 +231,7 @@ export class Editor {
       pointerup: (e) => this.pointerUp(e),
       pointercancel: (e) => this.pointerUp(e),
       pointerleave: () => (this.ring.hidden = true),
+      wheel: (e) => this.wheel(e),
     };
     // before the viewer's own handlers: taking hold of a camera must not turn the scene too
     for (const [type, fn] of Object.entries(this.handlers)) this.canvas.addEventListener(type, fn, true);
@@ -225,6 +250,7 @@ export class Editor {
     this.data = { position: viewer.data.position, color: viewer.data.color, material: viewer.data.material };
     this.sel = new Uint8Array(this.data.position.length / 3);
     this.mesh = null;
+    this.moving = null;
     this.dropAngles();
     this.selected = 0;
     this.grid = null;
@@ -321,6 +347,7 @@ export class Editor {
   }
 
   swapState(from, to) {
+    this.endMove();
     const entry = from.pop();
     if (!entry) return;
     const back = { bytes: entry.bytes };
@@ -420,7 +447,10 @@ export class Editor {
       controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
       controls.touches = { ONE: null, TWO: THREE.TOUCH.DOLLY_ROTATE };
     }
-    this.stage.classList.toggle('selecting', tool !== 'orbit' && tool !== 'camera');
+    this.endMove();
+    const placing = tool === 'move' || tool === 'turn';
+    if (placing) this.canvas.style.cursor = tool === 'move' ? 'move' : 'grab';
+    this.stage.classList.toggle('selecting', tool !== 'orbit' && tool !== 'camera' && !placing);
     this.ring.hidden = true;
     this.box.hidden = true;
   }
@@ -519,6 +549,19 @@ export class Editor {
       return;
     }
     if (this.mesh) return; // the points are not in sight
+    if (this.tool === 'move' || this.tool === 'turn') {
+      if (!this.selected) {
+        this.say('Select the part to move first, with Brush, Box or Wand.');
+        return;
+      }
+      this.viewer.stopRoute();
+      this.viewer.controls.autoRotate = false;
+      // Shift is the other of the two
+      this.stroke = { id: e.pointerId, start: at, last: at, place: (this.tool === 'turn') !== e.shiftKey ? 'turn' : 'move', moved: false };
+      this.canvas.setPointerCapture(e.pointerId);
+      e.preventDefault();
+      return;
+    }
     const value = e.shiftKey ? 0 : 255; // Shift takes away
     this.viewer.stopRoute();
     this.viewer.controls.autoRotate = false;
@@ -531,6 +574,13 @@ export class Editor {
       if (seed < 0) return;
       selectSimilar(this.data, this.neighbours(), this.sel, seed, this.tolerance, value);
       this.selectionChanged();
+      return;
+    }
+    if (this.tool === 'object') {
+      // a click selects the object under it; a drag moves what is selected (Shift: turns it)
+      this.stroke = { id: e.pointerId, start: at, last: at, value, object: true, place: e.shiftKey ? 'turn' : 'move', moved: false };
+      this.canvas.setPointerCapture(e.pointerId);
+      e.preventDefault();
       return;
     }
     this.stroke = { id: e.pointerId, start: at, last: at, value };
@@ -551,7 +601,14 @@ export class Editor {
     const stroke = this.stroke;
     if (this.tool === 'camera' && !stroke && this.active) this.canvas.style.cursor = this.cameraAt(at) >= 0 ? 'move' : '';
     if (!stroke || stroke.id !== e.pointerId) return;
-    if (stroke.camera !== undefined) {
+    if (stroke.place) {
+      if (!stroke.moved && Math.hypot(at.x - stroke.start.x, at.y - stroke.start.y) < 3) return;
+      // dragging with nothing selected takes the object under the pointer along
+      if (!stroke.moved && stroke.object && !this.selected) this.selectObject(stroke.start, 255);
+      if (!stroke.moved && !this.beginMove()) return;
+      stroke.moved = true;
+      this.dragSelection(stroke, at);
+    } else if (stroke.camera !== undefined) {
       if (!stroke.moved && Math.hypot(at.x - stroke.start.x, at.y - stroke.start.y) < 3) return;
       if (!stroke.moved) this.remember(['cameras']);
       stroke.moved = true;
@@ -575,6 +632,13 @@ export class Editor {
     if (!stroke || stroke.id !== e.pointerId) return;
     this.stroke = null;
     this.box.hidden = true;
+    if (stroke.place) {
+      if (stroke.moved) {
+        this.endMove();
+        this.say(`${stroke.place === 'turn' ? 'Turned' : 'Moved'} ${this.selected.toLocaleString()} points. Undo puts them back.`);
+      } else if (stroke.object && e.type === 'pointerup') this.selectObject(stroke.start, stroke.value);
+      return;
+    }
     if (stroke.camera !== undefined) {
       this.viewer.controls.enabled = true;
       if (stroke.moved) this.dropAngles();
@@ -582,6 +646,41 @@ export class Editor {
       return;
     }
     if (this.tool === 'box' && e.type === 'pointerup') this.selectBox(stroke.start, stroke.last, stroke.value);
+  }
+
+  // The object tool's click: all that hangs together with the point under `at`.
+  selectObject(at, value) {
+    const point = this.pick(at.x, at.y);
+    const seed = point ? nearestPoint(this.data.position, point.x, point.y, point.z) : -1;
+    if (seed < 0) return;
+    const count = selectIsland(this.neighbours(), this.sel, seed, value);
+    this.selectionChanged();
+    this.say(
+      value ? `Selected an object of ${count.toLocaleString()} points${count === this.count ? ': everything here hangs together' : ''}. Drag moves it, Shift-drag turns it, Shift and the wheel resize it. Click another to add it.`
+        : `Took away an object of ${count.toLocaleString()} points.`
+    );
+  }
+
+  // Shift and the wheel: the selected part larger or smaller, whatever the
+  // tool. The turns of one go at the wheel are one step for Undo.
+  wheel(e) {
+    if (!e.shiftKey || this.tool === 'orbit' || !this.active || !this.selected || this.mesh || this.stroke) return;
+    e.preventDefault();
+    e.stopImmediatePropagation(); // the view does not zoom meanwhile
+    if (!this.moving || !this.moving.wheel) {
+      if (!this.beginMove()) return;
+      this.moving.wheel = 1;
+    }
+    const delta = (e.deltaY || e.deltaX) * (e.deltaMode === 1 ? 33 : 1); // some browsers turn Shift and the wheel into a sideways scroll
+    const factor = (this.moving.wheel = Math.min(20, Math.max(0.05, this.moving.wheel * Math.exp(-delta * 0.0012))));
+    this.resizeSelection(factor);
+    this.say(`${Math.round(factor * 100)}% of its size.`);
+    clearTimeout(this.wheelTimer);
+    this.wheelTimer = setTimeout(() => {
+      if (!this.moving || !this.moving.wheel) return;
+      this.endMove();
+      this.say(`Resized ${this.selected.toLocaleString()} points to ${Math.round(factor * 100)}%. Undo puts them back.`);
+    }, 450);
   }
 
   // The brush: every point within the brush's radius of the one under the
@@ -641,6 +740,98 @@ export class Editor {
       sel[i] = value;
     }
     this.selectionChanged();
+  }
+
+  // ───────────── placing the selection: moved, turned, made larger or smaller
+
+  // Takes hold of the selected points as they are now. Until endMove(), every
+  // placeSelection() starts from here again, so a drag never adds up its own
+  // rounding. False when there is nothing to take hold of.
+  beginMove() {
+    this.endMove();
+    if (!this.selected || this.mesh) return false;
+    const p = this.data.position, sel = this.sel, n = this.selected;
+    const facing = knownNormals(p);
+    this.remember(['position'], true);
+    // the way the surface faces is turned along with the points: Undo needs it as it was
+    if (facing) keepNormals(this.undoStack[this.undoStack.length - 1].position, facing.slice());
+    const index = new Uint32Array(n), base = new Float32Array(n * 3), normals = facing ? new Int8Array(n * 3) : null;
+    let x = 0, y = 0, z = 0;
+    for (let i = 0, o = 0; i < sel.length; i++) {
+      if (!sel[i]) continue;
+      index[o] = i;
+      x += base[o * 3] = p[i * 3];
+      y += base[o * 3 + 1] = p[i * 3 + 1];
+      z += base[o * 3 + 2] = p[i * 3 + 2];
+      if (facing) normals.set(facing.subarray(i * 3, i * 3 + 3), o * 3);
+      o++;
+    }
+    this.moving = { index, base, normals, facing, centre: new THREE.Vector3(x / n, y / n, z / n) };
+    return true;
+  }
+
+  // matrix: where the points taken hold of go, in the cloud's coordinates (a move, a turn, one scale for all axes)
+  placeSelection(matrix) {
+    const { index, base, normals, facing } = this.moving;
+    const p = this.data.position, e = matrix.elements, n = index.length;
+    const s = Math.hypot(e[0], e[1], e[2]) || 1;
+    for (let o = 0; o < n; o++) {
+      const i = index[o] * 3, b = o * 3;
+      const x = base[b], y = base[b + 1], z = base[b + 2];
+      p[i] = e[0] * x + e[4] * y + e[8] * z + e[12];
+      p[i + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+      p[i + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+      if (normals) {
+        const nx = normals[b], ny = normals[b + 1], nz = normals[b + 2];
+        facing[i] = Math.round((e[0] * nx + e[4] * ny + e[8] * nz) / s);
+        facing[i + 1] = Math.round((e[1] * nx + e[5] * ny + e[9] * nz) / s);
+        facing[i + 2] = Math.round((e[2] * nx + e[6] * ny + e[10] * nz) / s);
+      }
+    }
+    const g = this.cloud.geometry;
+    g.getAttribute('position').needsUpdate = true;
+    if (normals && g.getAttribute('normal')) g.getAttribute('normal').needsUpdate = true;
+    this.pickStale = true;
+    this.viewer.dirty = true;
+  }
+
+  endMove() {
+    if (!this.moving) return;
+    this.moving = null;
+    this.grid = null;
+    this.changed();
+  }
+
+  // The drag of the Move and Turn tools. Moving goes across the picture, at
+  // the depth the part is at; turning is about the part's own middle, the way
+  // the pointer pushes it. Looking from another side reaches the other directions.
+  dragSelection(stroke, at) {
+    const { camera } = this.viewer;
+    const toWorld = this.cloud.matrixWorld;
+    const middle = this.moving.centre.clone().applyMatrix4(toWorld);
+    const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0), up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
+    const dx = at.x - stroke.start.x, dy = at.y - stroke.start.y;
+    const world = new THREE.Matrix4();
+    if (stroke.place === 'turn') {
+      const q = new THREE.Quaternion().setFromAxisAngle(up, dx * 0.008).multiply(new THREE.Quaternion().setFromAxisAngle(right, dy * 0.008));
+      world.makeTranslation(middle.x, middle.y, middle.z).multiply(new THREE.Matrix4().makeRotationFromQuaternion(q)).multiply(new THREE.Matrix4().makeTranslation(-middle.x, -middle.y, -middle.z));
+    } else {
+      let depth = -middle.clone().applyMatrix4(camera.matrixWorldInverse).z;
+      if (!(depth > 1e-6)) depth = camera.position.distanceTo(this.viewer.controls.target);
+      const pixel = (2 * depth * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / (this.canvas.clientHeight || 1);
+      const by = right.multiplyScalar(dx * pixel).addScaledVector(up, -dy * pixel);
+      world.makeTranslation(by.x, by.y, by.z);
+    }
+    this.placeSelection(new THREE.Matrix4().copy(toWorld).invert().multiply(world).multiply(toWorld));
+  }
+
+  // factor: how many times its size the selection becomes, about its own
+  // middle. Called over and over while a slider moves; endMove() settles it.
+  resizeSelection(factor) {
+    if (!this.moving && !this.beginMove()) return false;
+    const c = this.moving.centre;
+    this.placeSelection(new THREE.Matrix4().makeTranslation(c.x, c.y, c.z).multiply(new THREE.Matrix4().makeScale(factor, factor, factor)).multiply(new THREE.Matrix4().makeTranslation(-c.x, -c.y, -c.z)));
+    return true;
   }
 
   // ───────────── operations. Each returns a sentence about what it did.

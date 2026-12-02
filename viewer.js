@@ -109,12 +109,13 @@ function pixelsOf(texture) {
 // meshes under `solid`, each with the colour the surface has there (texture,
 // vertex colours or the material's own) and the way the surface faces.
 // toFile: takes the meshes' world coordinates to the ones the points are kept in.
+// skip(mesh): true for a mesh to leave out.
 // -> { position, color, material, normal (3 signed bytes per point) }
-function samplePoints(solid, toFile, want) {
+function samplePoints(solid, toFile, want, skip = () => false) {
   const parts = [];
   solid.updateWorldMatrix(true, true);
   solid.traverse((child) => {
-    if (child.isMesh && child.geometry.getAttribute('position')) parts.push(child);
+    if (child.isMesh && !skip(child) && child.geometry.getAttribute('position')) parts.push(child);
   });
   const lut = linear16(); // sRGB 8 bit -> linear 16 bit
   const v = new THREE.Vector3();
@@ -329,18 +330,23 @@ export async function parseScene(buffer, format) {
   const root = gltf.scene || gltf.scenes[0];
   root.updateMatrixWorld(true);
   const cameras = [];
+  const at = new THREE.Vector3(), turn = new THREE.Quaternion(), size = new THREE.Vector3();
   root.traverse((child) => {
     if (child.isCamera) {
+      // where it stands and how it is turned: a camera has no size, whatever the nodes above it say
+      child.matrixWorld.decompose(at, turn, size);
       cameras.push({
         name: child.name || '',
-        matrix: child.matrixWorld.toArray(),
+        matrix: new THREE.Matrix4().compose(at, turn, size.set(1, 1, 1)).toArray(),
         yfov: THREE.MathUtils.degToRad(child.isPerspectiveCamera ? child.fov : 50),
         aspect: child.isPerspectiveCamera && child.aspect > 0 ? child.aspect : 16 / 9,
       });
     }
   });
   // the little pyramids the server draws for the cameras are drawn here from the cameras themselves
-  const pyramid = (child) => cameras.length > 0 && (child.name === 'cameras' || (child.parent && child.parent.name === 'cameras'));
+  // (in a file merged of several, the loader numbers the later ones: cameras_1, ...)
+  const isPyramids = (name) => /^cameras(_\d+)?$/.test(name);
+  const pyramid = (child) => cameras.length > 0 && (isPyramids(child.name) || (!!child.parent && isPyramids(child.parent.name)));
   let points = 0, faces = 0;
   root.traverse((child) => {
     if (pyramid(child)) return;
@@ -359,11 +365,27 @@ export async function parseScene(buffer, format) {
     }
     return { ...none, cameras, solid: root };
   }
-  const data = gatherPoints(root, pyramid);
-  root.traverse((child) => {
-    if (child.geometry) child.geometry.dispose();
-    for (const material of [].concat(child.material || [])) material.dispose();
-  });
+  // Points and meshes in one file - several files merged, say: everything is
+  // points then, the meshes sampled over their surfaces (their vertices alone
+  // would leave every large triangle empty).
+  let data = gatherPoints(root, (child) => pyramid(child) || (faces > 0 && child.isMesh));
+  if (faces) {
+    let vertices = 0;
+    root.traverse((child) => {
+      if (child.isMesh && !pyramid(child)) vertices += child.geometry.getAttribute('position').count;
+    });
+    const more = samplePoints(root, new THREE.Matrix4(), Math.min(600000, Math.max(250000, vertices)), pyramid);
+    if (more) {
+      const join = (a, b) => {
+        const all = new a.constructor(a.length + b.length);
+        all.set(a);
+        all.set(b, a.length);
+        return all;
+      };
+      data = { position: join(data.position, more.position), color: join(data.color, more.color), material: join(data.material, more.material) };
+    }
+  }
+  disposeSolid(root);
   return { ...data, cameras };
 }
 

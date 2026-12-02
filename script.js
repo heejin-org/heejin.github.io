@@ -120,9 +120,10 @@ function describeServer(data, s) {
     type: /video|scene/.test(said) ? 'scene' : /image-to-3d|mesh|object/.test(said) ? 'object' : '',
     pipelines: strings(meta.pipelines),
     formats: Array.isArray(meta.output_formats) ? strings(meta.output_formats) : null,
+    maxImages: Number(meta.max_images) > 0 ? Number(meta.max_images) : 0, // pictures one request may hold; 0 = not said
   };
 }
-const NO_SERVER = { type: '', pipelines: [], formats: null };
+const NO_SERVER = { type: '', pipelines: [], formats: null, maxImages: 0 };
 let server = NO_SERVER; // of the endpoint in the settings, as last probed
 
 // { ok, label, detail, server }. The label says online or not, and never which model file the server runs.
@@ -147,7 +148,7 @@ function showServer() {
   $('drop-title').textContent = type === 'scene' ? 'Drop a video here' : type === 'object' ? 'Drop a picture here' : 'Drop a video or a picture here';
   $('drop-text').textContent =
     type === 'scene' ? 'or click to choose. Each video becomes one 3D scene, and reconstruction starts right away. Several pictures of one place, dropped together, work as well.'
-      : type === 'object' ? 'or click to choose. A picture becomes one 3D object, and the work starts right away. Several pictures of the object, dropped together, go in as one request.'
+      : type === 'object' ? 'or click to choose. A picture becomes one 3D object, and the work starts right away. ' + (server.maxImages === 1 ? 'This model takes one picture at a time: several dropped together become an object each.' : 'Several pictures of the object, dropped together, go in as one request.')
         : 'or click to choose. A video becomes a 3D scene, a picture a scene or a 3D object, and the work starts right away. Several pictures dropped together go in as one request.';
   const list = $('pipelines');
   list.textContent = '';
@@ -453,7 +454,7 @@ function renderQueue() {
       state.classList.add('bad');
     } else {
       const r = job.result, c = counts(job);
-      state.textContent = [c.points ? fmtCount(c.points) + ' points' : '', c.cameras ? c.cameras + ' frames' : '', c.triangles ? fmtCount(c.triangles) + ' triangles' : '', fmtBytes(r.blob.size), job.local ? 'opened from disk' : fmtSeconds(job.took)].filter(Boolean).join(' · ');
+      state.textContent = [c.points ? fmtCount(c.points) + ' points' : '', c.cameras ? c.cameras + ' frames' : '', c.triangles ? fmtCount(c.triangles) + ' triangles' : '', fmtBytes(r.blob.size), job.parts ? 'merged' : job.local ? 'opened from disk' : fmtSeconds(job.took)].filter(Boolean).join(' · ');
       state.classList.add('ok');
     }
     text.append(name, state);
@@ -524,21 +525,13 @@ function addFiles(files) {
   let skipped = '';
   let opened = null;
   const pictures = [];
+  // several .glb files that arrive together are one scene: they are merged
+  const together = files.filter((file) => /\.glb$/i.test(file.name));
+  const merge = together.length > 1;
   for (const file of files) {
+    if (merge && together.includes(file)) continue;
     if (SCENE_NAMES.test(file.name)) {
-      const format = file.name.split('.').pop().toLowerCase();
-      opened = {
-        id: nextId++,
-        files: [file],
-        name: file.name,
-        thumb: 'logo.png',
-        stem: file.name.replace(/\.[^.]+$/, '') || 'result',
-        status: 'done',
-        local: true,
-        format,
-        result: { blob: file, format, info: {}, url: URL.createObjectURL(file) },
-      };
-      jobs.push(opened);
+      jobs.push((opened = localJob(file)));
       continue;
     }
     if (file.size > MAX_UPLOAD_BYTES) {
@@ -568,10 +561,11 @@ function addFiles(files) {
   }
   // Pictures that arrive together belong together - views of one place, or of
   // one object - and go in as one request, for one result. The settings can
-  // say otherwise: then each is a request of its own.
+  // say otherwise, and so can the server, when its model takes one picture
+  // at a time: then each is a request of its own.
   if (pictures.length) {
     pictures.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-    const each = settings.pictures === 'each';
+    const each = settings.pictures === 'each' || server.maxImages === 1;
     for (const group of each ? pictures.map((picture) => [picture]) : [pictures]) {
       const stem = group[0].name.replace(/\.[^.]+$/, '') || 'result';
       jobs.push({
@@ -593,7 +587,65 @@ function addFiles(files) {
     renderQueue();
     pump();
   }
-  if (opened) showJob(opened);
+  if (merge) openMerged(together);
+  else if (opened) showJob(opened);
+}
+
+// a 3D file from disk, as a job that is done already
+function localJob(file) {
+  const format = file.name.split('.').pop().toLowerCase();
+  return {
+    id: nextId++,
+    files: [file],
+    name: file.name,
+    thumb: 'logo.png',
+    stem: file.name.replace(/\.[^.]+$/, '') || 'result',
+    status: 'done',
+    local: true,
+    format,
+    result: { blob: file, format, info: {}, url: URL.createObjectURL(file) },
+  };
+}
+
+// Several .glb files as one job: one new .glb holding all of them, each as it
+// is - meshes, textures, cameras - which is then opened like any file from disk.
+// job.row: the files side by side, or each where its own coordinates put it.
+async function mergedResult(job) {
+  const { mergeGlbs } = await import('./merge.js');
+  const files = await Promise.all(job.parts.map(async (file) => ({ name: file.name, buffer: await file.arrayBuffer() })));
+  const blob = new Blob(mergeGlbs(files, { row: job.row }), { type: 'model/gltf-binary' });
+  return { blob, format: 'glb', info: {}, url: URL.createObjectURL(blob) };
+}
+
+async function openMerged(files) {
+  files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const job = {
+    id: nextId++,
+    files,
+    parts: files,
+    row: true,
+    name: `${files.length} files merged: ${files.map((file) => file.name).join(' + ')}`,
+    thumb: 'logo.png',
+    stem: `${files[0].name.replace(/\.[^.]+$/, '') || 'scene'}-merged-${files.length}`,
+    status: 'done',
+    local: true,
+    format: 'glb',
+  };
+  setStatus(`Merging ${files.length} files…`, 'spin');
+  try {
+    job.result = await mergedResult(job);
+  } catch (e) {
+    console.error(e);
+    // what cannot be merged can still be looked at: one by one
+    const singles = files.map(localJob);
+    jobs.push(...singles);
+    await showJob(singles[singles.length - 1]);
+    setStatus(`Could not merge the files: ${e instanceof RangeError ? 'not enough memory for that here.' : e.message} They are opened one by one instead.`, 'bad');
+    return;
+  }
+  jobs.push(job);
+  setStatus(`Merged ${files.length} files into one scene.`, 'ok');
+  await showJob(job);
 }
 
 function removeJob(job) {
@@ -812,6 +864,7 @@ function syncViewbar() {
 function showJobMeta(job) {
   const r = job.result, c = counts(job);
   const items = [];
+  if (job.parts) items.push(['merged', `${job.parts.length} files`]);
   if (c.points) items.push(['points', fmtCount(c.points)]);
   if (c.cameras) items.push(['frames', String(c.cameras)]);
   if (r.info.frameSize) items.push(['seen at', r.info.frameSize.replace('x', ' × ')]);
@@ -835,6 +888,10 @@ async function showJob(job) {
   $('download').href = r.url;
   $('download').download = `${job.stem}.${r.format}`;
   $('download').textContent = `Download .${r.format}`;
+  $('download').title = job.parts ? 'The merged scene as one file, every mesh and texture as it was' : '';
+  $('tog-row').hidden = !job.parts;
+  $('tog-row').setAttribute('aria-pressed', String(!!job.row));
+  $('tog-row').disabled = !!job.edited;
   $('out').hidden = false;
   $('stage-empty').hidden = true;
   $('out').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -898,6 +955,27 @@ $('tog-fly').addEventListener('click', () => {
     viewer.playRoute();
   }
 });
+// A merged scene: its files side by side, or each where its own coordinates put it.
+let arranging = false;
+$('tog-row').addEventListener('click', async () => {
+  const job = shownJob();
+  if (!job || !job.parts || arranging || editBusy) return;
+  arranging = true;
+  try {
+    job.row = !job.row;
+    const result = await mergedResult(job);
+    URL.revokeObjectURL(job.result.url);
+    job.result = result;
+    job.counted = null;
+    if (jobs.includes(job) && shownId === job.id) await showJob(job);
+  } catch (e) {
+    console.error(e);
+    job.row = !job.row;
+    setStatus('Could not arrange the files anew: ' + e.message, 'bad');
+  } finally {
+    arranging = false;
+  }
+});
 $('view-size').addEventListener('input', () => viewer && viewer.setPointSize(pointSize()));
 $('btn-reset-view').addEventListener('click', () => viewer && viewer.resetView());
 
@@ -932,7 +1010,7 @@ function showEditState(state) {
     // the editor works on points: a mesh is edited as the points sampled from its surface
     `${state.points.toLocaleString()} points${viewer && viewer.solid ? ', sampled from the mesh to edit it (Download still gives the mesh as it arrived)' : ''}. ` +
     (none ? 'Nothing selected: Colour, Clean up and Surface work on all of them.' : `${state.selected.toLocaleString()} selected: Region, Clean up and Surface work on them.`);
-  $('ed-crop').disabled = $('ed-delete').disabled = $('ed-grow').disabled = none;
+  $('ed-crop').disabled = $('ed-delete').disabled = $('ed-grow').disabled = $('ed-size').disabled = none;
 
   // the route and the camera picked from it
   const held = state.camera >= 0;
@@ -958,6 +1036,7 @@ function showEditState(state) {
   $('ed-redo').disabled = !state.canRedo;
   const job = shownJob();
   $('ed-reset').disabled = !state.dirty && !(job && job.edited);
+  $('tog-row').disabled = !$('ed-reset').disabled; // the edits were made to this arrangement
 }
 
 // The editor, holding what the viewer shows; null when there is nothing.
@@ -971,6 +1050,7 @@ async function getEditor() {
     editor.tolerance = Number($('ed-tolerance').value) / 100;
     editor.visibleOnly = $('ed-visible').checked;
     viewer.insetOn = $('ed-cam-inset').checked;
+    editor.say = (text) => setEditStatus(text);
   }
   if (!viewer.model) return null;
   if (viewer.solid && !viewer.setAsPoints(true)) return null;
@@ -1039,9 +1119,12 @@ function setTool(tool) {
     setEditStatus(
       tool === 'brush' ? 'Drag over the scene to select. Shift-drag takes away. The right button turns the scene.'
         : tool === 'box' ? 'Drag a rectangle to select. Shift-drag takes away. The right button turns the scene.'
+          : tool === 'object' ? 'Click an object to select all of it, then drag to move it, Shift-drag to turn it, Shift and the wheel (or the size slider) to resize it. Shift-click takes an object away. The right button turns the scene.'
+          : tool === 'move' ? 'Drag the selected part to where it belongs: it moves across the picture. Shift-drag turns it, Shift and the wheel resize it. The right button turns the scene, to move it the other way.'
+          : tool === 'turn' ? 'Drag to turn the selected part about its middle. Shift-drag moves it, Shift and the wheel resize it. The right button turns the scene.'
           : 'Click a colour to select its area. Shift-click takes away. The right button turns the scene.'
     );
-  } else if (/right button|Click a camera/.test($('ed-status').textContent)) setEditStatus('');
+  } else if (/right button|Click a camera|an object of|of its size|Undo puts/.test($('ed-status').textContent)) setEditStatus('');
   if (editor) editor.setTool(tool);
 }
 
@@ -1083,6 +1166,20 @@ $$('#editor [data-tool]').forEach((b) =>
 );
 $('ed-brush').addEventListener('input', (e) => editor && (editor.brushSize = Number(e.target.value)));
 $('ed-tolerance').addEventListener('input', (e) => editor && (editor.tolerance = Number(e.target.value) / 100));
+// the size of the selected part: the slider is a factor, 1/4 to 4, and goes back to the middle once let go
+$('ed-size').addEventListener('input', (e) => {
+  if (!editor || !editor.active || editBusy) return;
+  const factor = Math.pow(4, Number(e.target.value) / 100);
+  if (editor.resizeSelection(factor)) setEditStatus(`${Math.round(factor * 100)}% of its size.`);
+  else setEditStatus('Select the part to resize first, with Brush, Box or Wand.');
+});
+$('ed-size').addEventListener('change', (e) => {
+  e.target.value = 0;
+  if (editor && editor.moving) {
+    editor.endMove();
+    setEditStatus(`Resized ${editor.selected.toLocaleString()} points. Undo puts them back.`, 'ok');
+  }
+});
 $('ed-visible').addEventListener('change', (e) => editor && (editor.visibleOnly = e.target.checked));
 
 $('ed-all').addEventListener('click', () => edit('', (ed) => ed.selectAll()));
