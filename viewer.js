@@ -1034,13 +1034,23 @@ export class Viewer {
   }
 
   // Flies the view along the route, seeing what each frame's camera saw.
+  // clock: a function saying how far along the route the view is, 0 to 1 - the
+  // flight then follows it (a video being played, say) for as long as it is
+  // not stopped; without one it runs from the start to the end by itself.
   // Returns false when the scene has no cameras to follow.
-  playRoute() {
+  playRoute(clock = null) {
     if (!this.model || this.cameras.length < 2 || !this.curve) return false;
-    if (this.flight) return true;
+    if (this.flight) {
+      this.flight.clock = clock;
+      this.flight.last = -1;
+      this.flight.start = 0;
+      return true;
+    }
     const count = this.cameras.length;
     this.flight = {
       start: 0,
+      clock,
+      last: -1,
       duration: Math.min(24, Math.max(4, count * 0.45)) * 1000,
       saved: {
         position: this.camera.position.clone(),
@@ -1077,8 +1087,8 @@ export class Viewer {
     const flight = this.flight;
     if (!flight.start) flight.start = now;
     const count = this.cameras.length;
-    const t = Math.min(1, (now - flight.start) / flight.duration);
-    const eased = t * t * (3 - 2 * t);
+    const t = flight.clock ? Math.min(1, Math.max(0, flight.clock() || 0)) : Math.min(1, (now - flight.start) / flight.duration);
+    const eased = flight.clock ? t : t * t * (3 - 2 * t);
     const u = eased * (count - 1);
     const i = Math.min(count - 2, Math.floor(u)), f = u - i;
     this.camera.position.copy(this.curve.getPoint(eased));
@@ -1089,8 +1099,10 @@ export class Viewer {
     const fitted = this.camera.aspect >= aspect ? yfov : 2 * Math.atan((Math.tan(yfov / 2) * aspect) / this.camera.aspect);
     this.camera.fov = THREE.MathUtils.radToDeg(Math.min(fitted, 2.6));
     this.camera.updateProjectionMatrix();
-    this.dirty = true;
-    if (t >= 1 && now - flight.start > flight.duration + 900) this.stopRoute();
+    // a clock that stands still (the video is paused) leaves nothing to draw anew
+    if (!flight.clock || t !== flight.last) this.dirty = true;
+    flight.last = t;
+    if (!flight.clock && t >= 1 && now - flight.start > flight.duration + 900) this.stopRoute();
   }
 
   // ───────────── the view

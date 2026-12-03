@@ -9,7 +9,7 @@
   <meta name="description" content="Turn a video or a picture into 3D: drop a clip and look around the place it was filmed in, or a picture and get the object in it as a 3D model. View, edit and download the result.">
   <link rel="icon" type="image/png" href="logo.png">
   <link rel="alternate icon" type="image/x-icon" href="logo.ico">
-  <link rel="stylesheet" href="styles.css?v=8">
+  <link rel="stylesheet" href="styles.css?v=11">
   <!-- three.js is vendored in vendor/three and loaded only when a scene is shown -->
   <script type="importmap">{ "imports": { "three": "./vendor/three/three.module.min.js" } }</script>
   <script>
@@ -68,13 +68,22 @@
       <ol class="queue" id="queue" aria-label="What was dropped, and the 3D made of it"></ol>
 
       <ul class="tips">
-        <li><strong>Video to 3D:</strong> film one place while moving through it or around it. A short clip is plenty; several pictures of the place, dropped together, work as well.</li>
+        <li><strong>Video to 3D:</strong> film one place while moving through it or around it. A short clip is plenty; several pictures of the place, dropped together, work as well. The video plays beside its scene: play or scrub it, and the 3D view goes where the camera was at that moment.</li>
         <li><strong>Image to 3D:</strong> one object, all of it in view, on a calm background. With a model that takes several views, drop the pictures of it together.</li>
         <li>The result can be changed after it arrives: press <strong>Edit</strong> under the viewer to cut it, move its parts, give its surfaces a material, draw a camera route or turn points into a mesh. A <code>.glb</code>, <code>.ply</code> or <code>.obj</code> dropped here opens too, and two or more <code>.glb</code> files dropped together are merged into one scene, to edit and save as one new <code>.glb</code>.</li>
       </ul>
     </div>
 
     <div class="play-out" id="play-out" aria-label="3D viewer">
+      <div class="stages" id="stages">
+      <!-- the video that was dropped, to play beside the scene made of it -->
+      <div class="source" id="source" hidden>
+        <video id="source-video" controls playsinline preload="metadata" aria-label="The video that was dropped"></video>
+        <div class="source-tag" id="source-tag">source video</div>
+        <button class="stage-btn source-close" type="button" id="btn-source-close" aria-label="Fold the video away" title="Fold the video away: the scene takes the room. The video button on the scene brings it back">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
       <div class="stage" id="stage">
         <div class="stage-msg" id="stage-empty">
           <svg viewBox="0 0 24 24" width="44" height="44" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17c3-7 6 2 9-4s5-7 9-6"/><circle cx="3" cy="17" r="1.4"/><circle cx="21" cy="7" r="1.4"/><path d="M6 6h.01M10 4h.01M15 5h.01M8 9h.01M17 12h.01M19 16h.01M13 18h.01M9 20h.01M16 20h.01" stroke-width="1.8"/></svg>
@@ -91,6 +100,9 @@
         </div>
         <div class="stage-tag" id="stage-tag" hidden>following the camera · drag to stop</div>
         <div class="stage-tools">
+          <button class="stage-btn" type="button" id="btn-source" aria-pressed="true" aria-controls="source" aria-label="Show the source video" title="Source video: shown beside the scene, or folded away" hidden>
+            <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="12" height="12" rx="2"/><path d="M15 10.5l6-3.5v10l-6-3.5"/></svg>
+          </button>
           <button class="stage-btn" type="button" id="btn-expand" aria-pressed="false" aria-label="Expand the viewer" title="Expand">
             <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4"/></svg>
           </button>
@@ -100,12 +112,14 @@
           </button>
         </div>
       </div>
+      </div>
 
       <div id="out" hidden>
         <div class="viewbar">
           <button class="tog" type="button" id="tog-rotate" aria-pressed="true">Rotate</button>
           <button class="tog" type="button" id="tog-route" aria-pressed="true" title="The way the camera went: a line from the first frame (red) to the last (violet), with each frame's camera on it">Motion route</button>
           <button class="tog" type="button" id="tog-fly" aria-pressed="false" title="Fly along the motion route, seeing what the camera saw">Play route</button>
+          <button class="tog" type="button" id="tog-video" aria-pressed="true" title="The video that was dropped, beside the scene. Playing it flies the view along the motion route, frame for frame, and Play route plays it" hidden>Source video</button>
           <button class="tog" type="button" id="tog-clay" aria-pressed="false" title="The shape alone, without its colours">Shape only</button>
           <button class="tog" type="button" id="tog-wire" aria-pressed="false" title="The triangles the mesh is made of" hidden>Wireframe</button>
           <button class="tog" type="button" id="btn-reset-view">Reset view</button>
@@ -361,6 +375,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="chase.js?v=6"></script>
-<script src="script.js?v=11"></script>
+<script src="script.js?v=13"></script>
 </body>
 </html>

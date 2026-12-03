@@ -476,6 +476,7 @@ function renderQueue() {
     li.append(img, text, btns);
     list.append(li);
   }
+  syncSource();
 }
 
 // What a finished job holds, as the server said it or, failing that, as the viewer counted it.
@@ -654,6 +655,10 @@ function removeJob(job) {
   jobs.splice(i, 1);
   if (job.ownThumb) URL.revokeObjectURL(job.thumb);
   if (job.result) URL.revokeObjectURL(job.result.url);
+  if (job.videoUrl) {
+    if (sourceOf === job) showSource(null);
+    URL.revokeObjectURL(job.videoUrl);
+  }
   if (job.id === shownId) {
     shownId = 0;
     const other = [...jobs].reverse().find((j) => j.status === 'done');
@@ -819,6 +824,8 @@ async function getViewer() {
   viewer.onFlight = (on) => {
     $('tog-fly').setAttribute('aria-pressed', String(on));
     $('stage-tag').hidden = !on;
+    if (!on) following = false;
+    $('stage-tag').textContent = following ? 'following the video · drag to stop' : 'following the camera · drag to stop';
   };
   return viewer;
 }
@@ -928,6 +935,8 @@ async function openShown(job) {
   if (shownId !== job.id) return;
   if (!job.edited) {
     job.counted = counted;
+    // the route as it arrived: the one the frames of the video stand on
+    job.route0 = v.cameras.map((camera) => [...camera.matrix]);
     showJobMeta(job);
     renderQueue();
   }
@@ -949,12 +958,151 @@ toggle('tog-clay', (v, on) => v.setClay(on));
 toggle('tog-wire', (v, on) => v.setWireframe(on));
 $('tog-fly').addEventListener('click', () => {
   if (!viewer) return;
-  if (viewer.flight) viewer.stopRoute();
-  else {
+  if (viewer.flight) {
+    if (following) sourceVideo.pause();
+    viewer.stopRoute();
+  } else if (canFollow()) {
+    // with the video beside it, the two play as one: the video keeps the time
+    if (sourceVideo.ended || sourceVideo.currentTime >= sourceVideo.duration - 0.05) sourceVideo.currentTime = 0;
+    follow();
+    sourceVideo.play().catch(() => {});
+  } else {
     if (editor) setTool('orbit'); // the view cannot be drawn on while it flies
     viewer.playRoute();
   }
 });
+
+// ───────────────────────────── the source video, beside the scene made of it
+//
+// The video that was dropped plays in a pane of its own, left of the viewer.
+// Once its scene is there, the two are one: while the video plays, or is
+// scrubbed, the view flies along the motion route to where the camera was at
+// that moment of the video, so what was filmed and what was reconstructed can
+// be compared frame for frame. Taking hold of the scene sets the view free
+// again; the video plays on.
+
+const sourceVideo = $('source-video');
+let sourceOf = null; // the job whose video is in the pane
+let following = false; // the flight in the viewer runs on the video's clock
+
+// Which job's video belongs in the pane: that of the result in the viewer;
+// before there is one, the video being worked on, or the next one waiting.
+function sourceJob() {
+  const job = shownJob() || (running && running.job) || jobs.find((j) => j.status === 'queued' && j.input === 'video') || [...jobs].reverse().find((j) => j.input === 'video');
+  return job && job.input === 'video' ? job : null;
+}
+
+function showSource(job) {
+  if (sourceOf === job) return;
+  if (following && viewer) viewer.stopRoute();
+  sourceOf = job;
+  if (job) {
+    if (!job.videoUrl) job.videoUrl = URL.createObjectURL(job.files[0]);
+    $('source').style.removeProperty('--ar');
+    $('source-tag').textContent = 'source video';
+    sourceVideo.src = job.videoUrl;
+  } else {
+    sourceVideo.pause();
+    sourceVideo.removeAttribute('src');
+    sourceVideo.load();
+  }
+}
+
+// Called whenever the list of jobs changed: the pane shows what belongs in it now.
+function syncSource() {
+  const job = sourceJob();
+  const button = $('tog-video');
+  button.hidden = !job;
+  button.disabled = !!(job && job.unplayable);
+  button.title = job && job.unplayable
+    ? 'This browser cannot play that video file (the server could still read it), so there is nothing to show beside the scene.'
+    : 'The video that was dropped, beside the scene. Playing it flies the view along the motion route, frame for frame, and Play route plays it';
+  // the same switch on the scene itself: there before a result is, and in full screen
+  const onStage = $('btn-source');
+  onStage.hidden = button.hidden || button.disabled;
+  onStage.setAttribute('aria-pressed', String(pressed('tog-video')));
+  onStage.setAttribute('aria-label', pressed('tog-video') ? 'Fold the source video away' : 'Show the source video');
+  showSource(job && !job.unplayable ? job : null);
+  // folded away, the video stays loaded where it stood: it only stops, and lets go of the view
+  const folded = !sourceOf || !pressed('tog-video');
+  if (folded && sourceOf) {
+    if (following && viewer) viewer.stopRoute();
+    sourceVideo.pause();
+  }
+  $('source').hidden = folded;
+}
+
+function foldSource(on = !pressed('tog-video')) {
+  $('tog-video').setAttribute('aria-pressed', String(on));
+  syncSource();
+}
+$('tog-video').addEventListener('click', () => foldSource());
+$('btn-source').addEventListener('click', () => foldSource());
+$('btn-source-close').addEventListener('click', () => {
+  foldSource(false);
+  $('btn-source').focus();
+});
+
+// a file the server reads is not always one the browser plays (.mkv, .avi, a codec it lacks)
+function sourceFailed() {
+  const job = sourceOf;
+  if (!job) return;
+  job.unplayable = true;
+  syncSource();
+  toast('This browser cannot play that video file');
+}
+sourceVideo.addEventListener('error', sourceFailed);
+sourceVideo.addEventListener('loadedmetadata', () => {
+  if (!sourceVideo.videoWidth) return sourceFailed(); // sound alone: nothing to compare
+  $('source').style.setProperty('--ar', String(sourceVideo.videoWidth / sourceVideo.videoHeight));
+});
+
+// The seconds of the video the route runs through. The server takes a frame
+// every 1/fps seconds from the start, so camera i stands at i/fps. When the
+// page did not ask for a rate, the frames are taken to span the whole video,
+// short of the last gap between two of them.
+function routeSeconds(job, cameras) {
+  const duration = sourceVideo.duration;
+  if (!isFinite(duration) || duration <= 0 || cameras < 2) return 0;
+  const fps = Number(job.fields && job.fields.fps);
+  if (fps > 0 && (cameras - 1) / fps <= duration + 0.5 / fps) return (cameras - 1) / fps;
+  return (duration * (cameras - 1)) / (cameras - 0.5);
+}
+
+// Is the route in the viewer still the one the video was filmed along? One
+// drawn or changed in the editor has nothing to do with the video any more.
+function routeIsVideos(job) {
+  const now = viewer.cameras, was = job.route0;
+  if (!was || was.length !== now.length) return false;
+  for (let i = 0; i < now.length; i++) {
+    const a = now[i].matrix, b = was[i];
+    for (let k = 0; k < 16; k++) if (Math.abs(a[k] - b[k]) > 1e-3 * (1 + Math.abs(b[k]))) return false;
+  }
+  return true;
+}
+
+function canFollow() {
+  const job = sourceOf;
+  return !!job && !$('source').hidden && !!viewer && job.id === shownId && sourceVideo.readyState >= 1 && viewer.cameras.length > 1 && !!viewer.curve && routeIsVideos(job);
+}
+
+// Ties the view to the video: from here on it stands where the camera stood
+// at the moment the video shows, until the scene is taken hold of.
+function follow() {
+  if (following && viewer.flight) return true;
+  if (!canFollow()) return false;
+  const seconds = routeSeconds(sourceOf, viewer.cameras.length);
+  if (!seconds) return false;
+  if (editor) setTool('orbit'); // the view cannot be drawn on while it flies
+  following = true;
+  if (!viewer.playRoute(() => sourceVideo.currentTime / seconds)) following = false;
+  else viewer.onFlight(true);
+  return following;
+}
+
+sourceVideo.addEventListener('play', follow);
+// scrubbing a video that stands still shows that moment in the scene as well
+sourceVideo.addEventListener('seeking', follow);
 // A merged scene: its files side by side, or each where its own coordinates put it.
 let arranging = false;
 $('tog-row').addEventListener('click', async () => {

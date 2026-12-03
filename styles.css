@@ -123,6 +123,17 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 0;
 /* ── the viewer ── */
 .play-out { padding: 14px; }
 .stage { position: relative; height: clamp(340px, 52vw, 520px); border-radius: 9px; overflow: hidden; background: var(--stage); }
+/* the dropped video beside the scene; one under the other where there is no room for two */
+.stages { display: flex; flex-wrap: wrap; gap: 10px; container-type: inline-size; }
+.stages > .stage { flex: 1 1 0; min-width: 0; }
+.source { position: relative; flex: 1 1 0; min-width: 0; border-radius: 9px; overflow: hidden; background: #000; }
+.source video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+.source-close { position: absolute; top: 10px; right: 10px; z-index: 1; }
+.source-tag { position: absolute; left: 10px; top: 10px; padding: 3px 9px; border-radius: 999px; font: 12px var(--mono); color: #fff; background: rgba(15, 16, 20, .62); pointer-events: none; white-space: nowrap; }
+@container (max-width: 640px) {
+  .stages > .stage { flex-basis: 100%; }
+  .source { flex: none; order: 1; width: 100%; aspect-ratio: var(--ar, 16 / 9); max-height: 46vh; } /* under the scene */
+}
 .stage canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 .stage canvas:active { cursor: grabbing; }
 .stage-msg { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 6px; padding: 24px; text-align: center; pointer-events: none; }
@@ -143,7 +154,8 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 0;
 
 /* full screen: the viewer and its buttons, nothing else (the class also serves browsers without the Fullscreen API) */
 .play-out.fs { position: fixed; inset: 0; z-index: 40; width: 100%; height: 100%; margin: 0; border: 0; border-radius: 0; padding: 10px; display: flex; flex-direction: column; overflow: auto; background: var(--surface); }
-.play-out.fs .stage { flex: 1 1 auto; height: auto; min-height: 58vh; }
+.play-out.fs .stages { flex: 1 1 auto; min-height: 58vh; }
+.play-out.fs .stage { height: auto; min-height: 30vh; }
 .play-out.fs #out { flex: none; }
 .play-out.fs .meta, .play-out.fs #btn-expand { display: none; }
 
