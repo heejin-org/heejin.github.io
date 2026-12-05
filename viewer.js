@@ -505,6 +505,7 @@ export class Viewer {
     this.selected = -1; // the camera the editor holds, drawn in white
     this.insetOn = false; // draw what that camera sees in a corner
     this.mesh = null; // the scene as a triangle mesh, shown in place of the points
+    this.edgesOn = false; // the faces of a trimmed mesh drawn as lines
     this.clay = false;
     this.sizeFactor = 1;
     this.pointSize = 0.01; // in the scene's own units, set with the points
@@ -838,10 +839,172 @@ export class Viewer {
   hideMesh() {
     if (!this.mesh) return;
     this.mesh.removeFromParent();
-    this.mesh.geometry.dispose();
-    for (const material of this.mesh.material) material.dispose();
+    this.mesh.traverse((child) => {
+      child.geometry.dispose();
+      for (const material of [].concat(child.material)) {
+        if (material.map) material.map.dispose();
+        material.dispose();
+      }
+    });
     this.mesh = null;
     this.showParts();
+  }
+
+  // ───────────── an object made smaller: the trimmer's mesh
+
+  // The triangles of the object as it arrived, as plain arrays in the file's
+  // coordinates, for trim.js: { position, index, color (sRGB bytes, 3 per
+  // vertex, or null when it has no colours), mr (metallic and roughness bytes,
+  // or null), material: { name, metallic, roughness, unlit }, sampled: its
+  // colours were read off a texture }. Null when there is no object.
+  solidArrays() {
+    if (!this.solid || !this.model) return null;
+    const parts = [];
+    this.solid.updateWorldMatrix(true, true);
+    this.solid.traverse((child) => {
+      if (child.isMesh && child.geometry.getAttribute('position')) parts.push(child);
+    });
+    let vertices = 0, corners = 0;
+    for (const part of parts) {
+      const count = part.geometry.getAttribute('position').count;
+      vertices += count;
+      corners += part.geometry.index ? part.geometry.index.count : count;
+    }
+    if (!corners) return null;
+    this.model.updateMatrixWorld(true);
+    const toFile = new THREE.Matrix4().copy(this.model.matrixWorld).invert();
+    const position = new Float32Array(vertices * 3), index = new Uint32Array(Math.floor(corners / 3) * 3);
+    let color = null, mr = null, sampled = false, material = null;
+    const lut = linear16();
+    const v = new THREE.Vector3();
+    let base = 0, at = 0;
+    for (const part of parts) {
+      const g = part.geometry, pos = g.getAttribute('position'), count = pos.count;
+      const m = new THREE.Matrix4().multiplyMatrices(toFile, part.matrixWorld);
+      for (let i = 0; i < count; i++) v.fromBufferAttribute(pos, i).applyMatrix4(m).toArray(position, (base + i) * 3);
+      const n = Math.floor((g.index ? g.index.count : count) / 3) * 3;
+      for (let i = 0; i < n && at < index.length; i++) index[at++] = base + (g.index ? g.index.getX(i) : i);
+
+      const own = [].concat(part.userData.material || part.material)[0];
+      if (!material && own) material = { name: own.name || '', metallic: own.metalness ?? 0, roughness: own.roughness ?? 1, unlit: !!own.isMeshBasicMaterial };
+      const tint = own && own.color ? own.color : new THREE.Color(1, 1, 1);
+      const white = tint.r === 1 && tint.g === 1 && tint.b === 1;
+      const col = own && own.vertexColors === false ? null : g.getAttribute('color');
+      const uv = g.getAttribute('uv');
+      const map = uv && own && own.map ? pixelsOf(own.map) : null;
+      if (col || map || !white) {
+        if (!color) color = new Uint8Array(vertices * 3).fill(168); // the parts with no colours: a light grey
+        if (map) sampled = true;
+        for (let i = 0; i < count; i++) {
+          let R = 1, G = 1, B = 1;
+          if (map) {
+            const x = uv.getX(i), y = uv.getY(i), fy = y - Math.floor(y);
+            const px = Math.min(map.w - 1, Math.floor((x - Math.floor(x)) * map.w)), py = Math.min(map.h - 1, Math.floor((map.flip ? 1 - fy : fy) * map.h));
+            const k = (py * map.w + px) * 4;
+            R = lut[map.data[k]] / 65535;
+            G = lut[map.data[k + 1]] / 65535;
+            B = lut[map.data[k + 2]] / 65535;
+          }
+          if (col) {
+            R *= col.getX(i);
+            G *= col.getY(i);
+            B *= col.getZ(i);
+          }
+          const o = (base + i) * 3;
+          color[o] = toSrgb8(R * tint.r);
+          color[o + 1] = toSrgb8(G * tint.g);
+          color[o + 2] = toSrgb8(B * tint.b);
+        }
+      }
+      const pbr = g.getAttribute(MR);
+      if (pbr) {
+        if (!mr) mr = new Uint8Array(vertices * 2);
+        for (let i = 0; i < count; i++) {
+          mr[(base + i) * 2] = Math.round(Math.min(1, Math.max(0, pbr.getX(i))) * 255);
+          mr[(base + i) * 2 + 1] = Math.round(Math.min(1, Math.max(0, pbr.getY(i))) * 255);
+        }
+      }
+      base += count;
+    }
+    // (parts without their own metallic and roughness, next to parts with: the material's)
+    return { position, index: at === index.length ? index : index.slice(0, at), color, mr: parts.length === 1 ? mr : null, material: material || { name: '', metallic: 0, roughness: 1, unlit: false }, sampled };
+  }
+
+  // mesh: what trimMesh() of trim.js returns; material: as solidArrays() gives it. Shown in place of all else.
+  showTrimmed(mesh, material) {
+    this.hideMesh();
+    if (!this.model) return;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(mesh.position, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(mesh.normal, 3));
+    g.setIndex(new THREE.BufferAttribute(mesh.index, 1));
+    const options = { side: THREE.DoubleSide };
+    if (mesh.color) {
+      // three.js wants the colours of vertices linear
+      const lut = linear16(), linear = new Float32Array(mesh.color.length);
+      for (let i = 0; i < linear.length; i++) linear[i] = lut[mesh.color[i]] / 65535;
+      g.setAttribute('color', new THREE.BufferAttribute(linear, 3));
+      options.vertexColors = true;
+    }
+    if (mesh.uv && mesh.texture) {
+      g.setAttribute('uv', new THREE.BufferAttribute(mesh.uv, 2));
+      const map = new THREE.DataTexture(mesh.texture.data, mesh.texture.size, mesh.texture.size, THREE.RGBAFormat);
+      map.colorSpace = THREE.SRGBColorSpace;
+      map.magFilter = THREE.LinearFilter;
+      map.minFilter = THREE.LinearMipmapLinearFilter;
+      map.generateMipmaps = true;
+      map.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+      map.needsUpdate = true;
+      options.map = map;
+    }
+    if (!mesh.color && !options.map) options.color = 0xc9ccd4;
+    let surface;
+    if (material && material.unlit) surface = new THREE.MeshBasicMaterial(options);
+    else {
+      surface = new THREE.MeshStandardMaterial({ ...options, metalness: material ? material.metallic : 0, roughness: material ? material.roughness : 1 });
+      if (mesh.mr) {
+        g.setAttribute(MR, new THREE.BufferAttribute(mesh.mr, 2, true));
+        withVertexPbr(surface);
+      }
+      this.scene.environment = this.environment();
+      this.scene.environmentIntensity = 0.6;
+    }
+    this.mesh = new THREE.Mesh(g, [surface]);
+    g.addGroup(0, mesh.index.length, 0);
+    this.mesh.frustumCulled = false;
+
+    // its faces drawn as lines: a quad as a quad, without the diagonal it is cut along
+    const pairs = [], seen = new Set();
+    const edge = (a, b) => {
+      // (the faces with their vertices shared: with a picture, every face is drawn with vertices of its own)
+      const key = a < b ? a * 4294967296 + b : b * 4294967296 + a;
+      if (seen.has(key)) return;
+      seen.add(key);
+      pairs.push(a, b);
+    };
+    const shared = mesh.base;
+    for (let f = 0; f < shared.quads.length; f += 4) for (let k = 0; k < 4; k++) edge(shared.quads[f + k], shared.quads[f + ((k + 1) & 3)]);
+    for (let f = 0; f < shared.tris.length; f += 3) for (let k = 0; k < 3; k++) edge(shared.tris[f + k], shared.tris[f + ((k + 1) % 3)]);
+    const lines = new THREE.BufferGeometry();
+    lines.setAttribute('position', new THREE.BufferAttribute(shared.position, 3));
+    lines.setIndex(new THREE.BufferAttribute(new Uint32Array(pairs), 1));
+    const wire = new THREE.LineSegments(lines, new THREE.LineBasicMaterial({ color: 0x101114, transparent: true, opacity: 0.55 }));
+    wire.frustumCulled = false;
+    wire.visible = this.edgesOn;
+    // the surface a little further from the eye than its lines
+    surface.polygonOffset = true;
+    surface.polygonOffsetFactor = 1;
+    surface.polygonOffsetUnits = 1;
+    this.mesh.add(wire);
+    this.model.add(this.mesh);
+    this.showParts();
+  }
+
+  // the faces of the trimmed mesh drawn as lines over it, or not
+  setEdges(on) {
+    this.edgesOn = on;
+    if (this.mesh) for (const child of this.mesh.children) child.visible = on;
+    this.dirty = true;
   }
 
   // ───────────── the motion route

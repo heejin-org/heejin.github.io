@@ -9,7 +9,7 @@
   <meta name="description" content="Turn a video or a picture into 3D: drop a clip and look around the place it was filmed in, or a picture and get the object in it as a 3D model. View, edit and download the result.">
   <link rel="icon" type="image/png" href="logo.png">
   <link rel="alternate icon" type="image/x-icon" href="logo.ico">
-  <link rel="stylesheet" href="styles.css?v=11">
+  <link rel="stylesheet" href="styles.css?v=12">
   <!-- three.js is vendored in vendor/three and loaded only when a scene is shown -->
   <script type="importmap">{ "imports": { "three": "./vendor/three/three.module.min.js" } }</script>
   <script>
@@ -247,6 +247,37 @@
               <button class="tog" type="button" id="ed-mesh-off" disabled title="Show the points again">Back to points</button>
             </div>
           </div>
+          <div class="ed-row">
+            <span class="ed-label">Trim</span>
+            <div class="ed-tools">
+              <button class="tog" type="button" id="ed-trim" title="Make the mesh small enough for a browser or a phone: far fewer faces, the same shape and colours">Trim mesh</button>
+              <label class="ed-opt">to
+                <select id="ed-trim-size" aria-label="How many triangles the trimmed mesh may have">
+                  <option value="5000">5,000</option>
+                  <option value="10000">10,000</option>
+                  <option value="20000" selected>20,000</option>
+                  <option value="50000">50,000</option>
+                  <option value="100000">100,000</option>
+                  <option value="200000">200,000</option>
+                </select>
+                triangles
+              </label>
+              <label class="ed-opt">colours
+                <select id="ed-trim-colours" aria-label="Where the trimmed mesh keeps its colours" title="On the vertices: the smallest file, and the colours as coarse as the mesh. In a picture: every face gets a patch of a texture painted from the mesh as it arrived, so the detail of the colours stays">
+                  <option value="vertex">on the vertices</option>
+                  <option value="1024">in a picture, 1024</option>
+                  <option value="2048">in a picture, 2048</option>
+                </select>
+              </label>
+              <label class="ed-opt" title="Draw the faces of the trimmed mesh as lines over it"><input type="checkbox" id="ed-trim-edges"> show its faces</label>
+              <span class="ed-break"></span>
+              <button class="tog" type="button" data-trim="glb" disabled title="The trimmed mesh with its colours, for browsers, phones and game engines">Save .glb</button>
+              <button class="tog" type="button" data-trim="obj" disabled title="The shape and the colours on its vertices as plain text, for programs that do not read .glb">Save .obj</button>
+              <label class="ed-opt" title="The .glb with positions in 16 bits and normals in 8 (KHR_mesh_quantization): about a third smaller. three.js, Babylon.js, model-viewer and Blender read it; some older programs do not"><input type="checkbox" id="ed-trim-tight"> fewer bits</label>
+              <span class="ed-opt ed-about" id="ed-trim-about" aria-live="polite" title="About how large the .glb will be with what is chosen here, worked out from the number of faces. The colours in a picture are a JPEG, whose size depends on what is in it"></span>
+              <button class="tog" type="button" id="ed-trim-off" disabled title="Show what was there before trimming">Back</button>
+            </div>
+          </div>
           <p class="ed-hint" id="ed-hint">Region, Clean up and Surface work on the selection, or on everything when nothing is selected.</p>
           <p class="status" id="ed-status" role="status" aria-live="polite"></p>
           <div class="ed-foot">
@@ -375,6 +406,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="chase.js?v=6"></script>
-<script src="script.js?v=13"></script>
+<script src="script.js?v=16"></script>
 </body>
 </html>

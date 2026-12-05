@@ -1179,6 +1179,10 @@ function showEditState(state) {
   $$('#editor [data-mesh]').forEach((b) => (b.disabled = !state.mesh));
   $('ed-mesh-off').disabled = !state.mesh;
   $('ed-mesh').setAttribute('aria-pressed', String(!!state.mesh));
+  $$('#editor [data-trim]').forEach((b) => (b.disabled = !state.trimmed));
+  $('ed-trim-off').disabled = !state.trimmed;
+  $('ed-trim').setAttribute('aria-pressed', String(!!state.trimmed));
+  showTrimEstimate();
 
   $('ed-undo').disabled = !state.canUndo;
   $('ed-redo').disabled = !state.canRedo;
@@ -1231,7 +1235,7 @@ async function edit(label, fn) {
       setEditStatus(label, 'spin');
       await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0))); // let the label show
     }
-    const said = fn(ed);
+    const said = await fn(ed);
     if (said !== undefined) setEditStatus(said, 'ok');
   } catch (e) {
     console.error(e);
@@ -1404,6 +1408,55 @@ $$('#editor [data-mesh]').forEach((b) =>
       if (!blob) return 'Convert the points to a mesh first.';
       const job = shownJob();
       const name = saveBlob(blob, `${job ? job.stem : 'result'}-asset.${b.dataset.mesh}`);
+      return `Saved ${name}, ${fmtBytes(blob.size)}.`;
+    })
+  )
+);
+
+// ─── Trim: the mesh made small enough for a browser or a phone
+$('ed-trim').addEventListener('click', () =>
+  edit('Starting the trimmer…', async (ed) => {
+    setTool('orbit');
+    const said = await ed.trim(trimOptions(), (text) => setEditStatus(text, 'spin'));
+    if (!ed.trimmed || said === undefined) return said;
+    const job = shownJob(), blob = ed.trimBlob('glb', $('ed-trim-tight').checked);
+    return `${said} Saved as a .glb it is ${fmtBytes(blob.size)}${job && job.result.format === 'glb' && !ed.mesh ? `, where it arrived as ${fmtBytes(job.result.blob.size)}` : ''}.`;
+  })
+);
+// what the trim would come to, as the options are chosen
+function trimOptions() {
+  const colours = $('ed-trim-colours').value;
+  return { triangles: Number($('ed-trim-size').value), colours: colours === 'vertex' ? 'vertex' : 'texture', textureSize: Number(colours) || 1024 };
+}
+function showTrimEstimate() {
+  const about = $('ed-trim-about');
+  const bytes = editor && editor.active ? editor.trimEstimate({ ...trimOptions(), tight: $('ed-trim-tight').checked }) : 0;
+  const job = shownJob();
+  about.textContent = bytes ? `about ${fmtBytes(bytes)}${job && job.result && job.result.format === 'glb' && !editor.mesh ? `, from ${fmtBytes(job.result.blob.size)}` : ''}` : '';
+}
+['ed-trim-size', 'ed-trim-colours', 'ed-trim-tight'].forEach((id) => $(id).addEventListener('change', showTrimEstimate));
+
+$('ed-trim-off').addEventListener('click', () =>
+  edit('', (ed) => {
+    const built = ed.mesh;
+    ed.dropMesh();
+    if (built) {
+      // the mesh the points were converted to was what got trimmed: that again
+      ed.mesh = built;
+      ed.viewer.showMesh(built);
+      ed.report();
+    }
+    return 'As it was before trimming.';
+  })
+);
+$('ed-trim-edges').addEventListener('change', (e) => viewer && viewer.setEdges(e.target.checked));
+$$('#editor [data-trim]').forEach((b) =>
+  b.addEventListener('click', () =>
+    edit('Writing the file…', (ed) => {
+      const blob = ed.trimBlob(b.dataset.trim, $('ed-trim-tight').checked);
+      if (!blob) return 'Trim the mesh first.';
+      const job = shownJob();
+      const name = saveBlob(blob, `${job ? job.stem : 'result'}-trimmed.${b.dataset.trim}`);
       return `Saved ${name}, ${fmtBytes(blob.size)}.`;
     })
   )

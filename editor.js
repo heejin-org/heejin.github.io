@@ -4,12 +4,14 @@
 // parts of it with the pointer, crops, deletes, recolours and cleans it, says
 // moves, turns and resizes the selected part, says
 // what its surfaces are made of, moves, adds and removes the cameras of the
-// motion route, turns the points into a triangle mesh, and writes the scene
-// out as a new .glb with the cameras (the motion route) still in it.
+// motion route, turns the points into a triangle mesh, trims a mesh down to a
+// size a browser or a phone can hold (trim.js, in a worker), and writes the
+// scene out as a new .glb with the cameras (the motion route) still in it.
 
 import * as THREE from 'three';
 import { knownNormals, keepNormals } from './viewer.js';
 import { MATERIALS, buildGrid, around, linear16, gltfMaterial, packGlb, meshFromPoints, meshGlb, meshPly, meshStl } from './surface.js';
+import { trimmedGlb, trimmedObj, estimateGlb } from './trim.js';
 
 const SEL = '_sel'; // as in viewer.js
 const MAT = '_mat';
@@ -81,6 +83,16 @@ function selectIsland(grid, sel, seed, value) {
     });
   }
   return count;
+}
+
+// A picture of the trimmer ({ size, data: RGBA }) as the bytes of a JPEG file.
+async function jpegOf(texture) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = texture.size;
+  canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(texture.data.buffer, texture.data.byteOffset, texture.data.length), texture.size, texture.size), 0, 0);
+  const blob = await new Promise((done) => canvas.toBlob(done, 'image/jpeg', 0.9));
+  if (!blob) throw new Error('the picture could not be packed');
+  return new Uint8Array(await blob.arrayBuffer());
 }
 
 // The scene as a binary glTF 2.0 file, laid out like the server's: the points
@@ -207,6 +219,8 @@ export class Editor {
     this.pickStale = true;
     this.stroke = null;
     this.mesh = null; // the scene as triangles, once it was asked for
+    this.trimmed = null; // a mesh made smaller: { mesh, material, picture }
+    this.trimWorker = null; // stops the trimmer while it is at work
     this.angles = null; // the camera as it was when the angle sliders stood at zero
     this.angleEpoch = 0; // counts up whenever those sliders have to go back to zero
     this.adjusting = false;
@@ -249,7 +263,10 @@ export class Editor {
     this.cloud = viewer.cloud;
     this.data = { position: viewer.data.position, color: viewer.data.color, material: viewer.data.material };
     this.sel = new Uint8Array(this.data.position.length / 3);
+    this.cancelTrim(); // a mesh of the scene before this one may still be at the trimmer's
     this.mesh = null;
+    this.trimmed = null;
+    this.edited = false;
     this.moving = null;
     this.dropAngles();
     this.selected = 0;
@@ -288,8 +305,9 @@ export class Editor {
     this.pickStale = true;
     this.viewer.dirty = true;
     // the mesh was made of the points as they were
-    if (this.mesh) {
+    if (this.mesh || this.trimmed) {
       this.mesh = null;
+      this.trimmed = null;
       this.viewer.hideMesh();
     }
     this.report();
@@ -308,6 +326,7 @@ export class Editor {
       fov: camera ? THREE.MathUtils.radToDeg(camera.yfov) : 0,
       angleEpoch: this.angleEpoch,
       mesh: this.mesh ? { vertices: this.mesh.position.length / 3, triangles: this.mesh.index.length / 3 } : null,
+      trimmed: this.trimmed ? this.trimmed.mesh.counts : null,
     });
   }
 
@@ -329,6 +348,7 @@ export class Editor {
         continue;
       }
       const array = key === 'sel' ? this.sel : this.data[key];
+      if (key !== 'sel') this.edited = true; // the points are no longer those of the object as it arrived
       entry[key] = copy ? array.slice() : array;
       entry.bytes += array.byteLength;
     }
@@ -548,7 +568,7 @@ export class Editor {
       e.preventDefault();
       return;
     }
-    if (this.mesh) return; // the points are not in sight
+    if (this.mesh || this.trimmed) return; // the points are not in sight
     if (this.tool === 'move' || this.tool === 'turn') {
       if (!this.selected) {
         this.say('Select the part to move first, with Brush, Box or Wand.');
@@ -664,7 +684,7 @@ export class Editor {
   // Shift and the wheel: the selected part larger or smaller, whatever the
   // tool. The turns of one go at the wheel are one step for Undo.
   wheel(e) {
-    if (!e.shiftKey || this.tool === 'orbit' || !this.active || !this.selected || this.mesh || this.stroke) return;
+    if (!e.shiftKey || this.tool === 'orbit' || !this.active || !this.selected || this.mesh || this.trimmed || this.stroke) return;
     e.preventDefault();
     e.stopImmediatePropagation(); // the view does not zoom meanwhile
     if (!this.moving || !this.moving.wheel) {
@@ -749,7 +769,7 @@ export class Editor {
   // rounding. False when there is nothing to take hold of.
   beginMove() {
     this.endMove();
-    if (!this.selected || this.mesh) return false;
+    if (!this.selected || this.mesh || this.trimmed) return false;
     const p = this.data.position, sel = this.sel, n = this.selected;
     const facing = knownNormals(p);
     this.remember(['position'], true);
@@ -1207,6 +1227,7 @@ export class Editor {
   buildMesh(detail) {
     const mesh = meshFromPoints(this.data, { detail });
     if (!mesh.index.length) return 'The points are too few or too far apart to make a surface of.';
+    this.trimmed = null;
     this.mesh = mesh;
     this.viewer.showMesh(mesh);
     this.pickStale = true;
@@ -1216,9 +1237,129 @@ export class Editor {
 
   dropMesh() {
     this.mesh = null;
+    this.trimmed = null;
     this.viewer.hideMesh();
     this.pickStale = true;
     this.report();
+  }
+
+  // ───────────── a mesh made smaller: the trimmer
+
+  // What there is to trim: the mesh the points were converted to, if one is in
+  // sight; or else the object as it arrived, a mesh already. A sentence when there is neither.
+  trimSource() {
+    const built = this.mesh;
+    if (built) {
+      const group = built.groups[0], made = group ? MATERIALS[group.material] : MATERIALS[0];
+      return {
+        input: { position: built.position.slice(), index: built.index.slice(), color: built.color.slice(), mr: null },
+        material: { name: 'surface:' + made.id, metallic: made.metal, roughness: made.rough, unlit: !group || group.material === 0 },
+        what: 'the mesh made of the points',
+      };
+    }
+    if (this.viewer.solid && this.edited) return 'The points were edited: convert them to a mesh first (3D asset, above), and that mesh is trimmed.';
+    const solid = this.viewer.solidArrays();
+    if (!solid) return 'Trim works on a mesh. Convert the points to one first (3D asset, above).';
+    return { input: { position: solid.position, index: solid.index, color: solid.color, mr: solid.mr }, material: solid.material, what: 'the mesh as it arrived', sampled: solid.sampled };
+  }
+
+  // About how large the .glb of a trim with these options would be, in bytes, before it is made;
+  // 0 when there is nothing here to trim. options: as for trim(), and tight.
+  trimEstimate(options) {
+    let before = 0, mr = false;
+    if (this.mesh) before = this.mesh.index.length / 3;
+    else if (this.viewer.solid && !this.edited) {
+      this.viewer.solid.traverse((child) => {
+        if (!child.isMesh) return;
+        const g = child.geometry;
+        before += Math.floor((g.index ? g.index.count : g.getAttribute('position').count) / 3);
+        if (g.getAttribute('_metallic_roughness')) mr = true;
+      });
+    }
+    return before ? estimateGlb({ ...options, before, mr }) : 0;
+  }
+
+  // options: { triangles, colours: 'vertex' | 'texture', textureSize }
+  // say(text): called as the work goes on. Resolves with a sentence about what was made.
+  async trim(options, say = () => {}) {
+    const source = this.trimSource();
+    if (typeof source === 'string') return source;
+    const { material, what, sampled } = source;
+    const before = source.input.index.length / 3;
+    if (before <= options.triangles) return `It has ${before.toLocaleString()} triangles already: that is no more than was asked for.`;
+    const epoch = (this.trimEpoch = (this.trimEpoch || 0) + 1);
+    let result;
+    try {
+      result = await this.runTrim(source.input, options, say);
+    } catch (e) {
+      if (e.message === 'cancelled') return undefined;
+      throw e;
+    }
+    if (epoch !== this.trimEpoch || !this.active) return undefined; // something else is in the viewer by now
+    let picture = null;
+    if (result.texture) {
+      say('Packing the picture…');
+      picture = await jpegOf(result.texture);
+    }
+    this.trimmed = { mesh: result, material, picture };
+    this.viewer.showTrimmed(result, material);
+    this.pickStale = true;
+    this.report();
+    const c = result.counts;
+    const made = `${c.triangles.toLocaleString()} triangles`;
+    const notes = [...result.notes];
+    if (sampled && !result.texture) notes.push('Its colours were read off its texture at the vertices: as a picture they keep more.');
+    return `Trimmed ${what}: ${before.toLocaleString()} triangles became ${made}${result.texture ? `, the colours in a picture of ${result.texture.size} × ${result.texture.size}` : ''}. ${notes.join(' ')}`.trim();
+  }
+
+  // one run of the worker
+  runTrim(input, options, say) {
+    return new Promise((resolve, reject) => {
+      this.cancelTrim();
+      const worker = new Worker(new URL('./trim-worker.js', import.meta.url), { type: 'module' });
+      const end = () => {
+        worker.terminate();
+        if (this.trimWorker === stop) this.trimWorker = null;
+      };
+      const stop = () => {
+        end();
+        reject(new Error('cancelled'));
+      };
+      this.trimWorker = stop;
+      worker.onmessage = (e) => {
+        const message = e.data;
+        if (message.type === 'progress') {
+          say(message.text);
+        } else if (message.type === 'done') {
+          end();
+          resolve(message.result);
+        } else {
+          end();
+          reject(new Error(message.message));
+        }
+      };
+      worker.onerror = (e) => {
+        end();
+        reject(new Error(e.message || 'the trimmer could not start'));
+      };
+      const buffers = [input.position.buffer, input.index.buffer];
+      if (input.color) buffers.push(input.color.buffer);
+      if (input.mr) buffers.push(input.mr.buffer);
+      worker.postMessage({ input, options }, buffers);
+    });
+  }
+
+  // stops the trimmer, if it is at work
+  cancelTrim() {
+    if (this.trimWorker) this.trimWorker();
+  }
+
+  // the trimmed mesh as a file. format: glb | obj; tight: the .glb in fewer bits (see trimmedGlb)
+  trimBlob(format, tight = false) {
+    if (!this.trimmed) return null;
+    const { mesh, material, picture } = this.trimmed;
+    if (format === 'obj') return new Blob(trimmedObj(mesh), { type: 'model/obj' });
+    return new Blob(trimmedGlb(mesh, { picture, material, tight }), { type: 'model/gltf-binary' });
   }
 
   // format: glb | ply | stl
@@ -1240,6 +1381,7 @@ export class Editor {
     for (const [type, fn] of Object.entries(this.handlers)) this.canvas.removeEventListener(type, fn, true);
     this.viewer.controls.removeEventListener('change', this.onCamera);
     this.setTool('orbit');
+    this.cancelTrim();
     this.ring.remove();
     this.box.remove();
     if (this.pickTarget) this.pickTarget.dispose();

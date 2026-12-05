@@ -292,3 +292,7 @@ dialog::backdrop { background: rgba(10, 10, 12, .5); backdrop-filter: blur(2px);
   * { transition-duration: .01ms !important; }
   .mon-hand, .mon-stars, .mon.masked .mon-mask { animation: none; }
 }
+
+/* the trimmer's guess at the size of the file */
+.ed-about { color: var(--ink); font-variant-numeric: tabular-nums; }
+.ed-about:empty { display: none; }
