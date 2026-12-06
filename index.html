@@ -9,7 +9,7 @@
   <meta name="description" content="Turn a video or a picture into 3D: drop a clip and look around the place it was filmed in, or a picture and get the object in it as a 3D model. View, edit and download the result.">
   <link rel="icon" type="image/png" href="logo.png">
   <link rel="alternate icon" type="image/x-icon" href="logo.ico">
-  <link rel="stylesheet" href="styles.css?v=12">
+  <link rel="stylesheet" href="styles.css?v=13">
   <!-- three.js is vendored in vendor/three and loaded only when a scene is shown -->
   <script type="importmap">{ "imports": { "three": "./vendor/three/three.module.min.js" } }</script>
   <script>
@@ -70,7 +70,7 @@
       <ul class="tips">
         <li><strong>Video to 3D:</strong> film one place while moving through it or around it. A short clip is plenty; several pictures of the place, dropped together, work as well. The video plays beside its scene: play or scrub it, and the 3D view goes where the camera was at that moment.</li>
         <li><strong>Image to 3D:</strong> one object, all of it in view, on a calm background. With a model that takes several views, drop the pictures of it together.</li>
-        <li>The result can be changed after it arrives: press <strong>Edit</strong> under the viewer to cut it, move its parts, give its surfaces a material, draw a camera route or turn points into a mesh. A <code>.glb</code>, <code>.ply</code> or <code>.obj</code> dropped here opens too, and two or more <code>.glb</code> files dropped together are merged into one scene, to edit and save as one new <code>.glb</code>.</li>
+        <li>The result can be changed after it arrives: press <strong>Edit</strong> under the viewer to cut it, move its parts, give its surfaces a material, draw a camera route or turn points into a mesh, and <strong>Trim</strong> to make it a far smaller file, with the original and the trimmed version side by side. A <code>.glb</code>, <code>.ply</code> or <code>.obj</code> dropped here opens too, and two or more <code>.glb</code> files dropped together are merged into one scene, to edit and save as one new <code>.glb</code>.</li>
       </ul>
     </div>
 
@@ -99,6 +99,8 @@
           </div>
         </div>
         <div class="stage-tag" id="stage-tag" hidden>following the camera · drag to stop</div>
+        <div class="stage-tag" id="stage-lost" role="status" hidden>3D view interrupted · waiting for the graphics card</div>
+        <div class="pane-tag" id="before-tag" hidden>before</div>
         <div class="stage-tools">
           <button class="stage-btn" type="button" id="btn-source" aria-pressed="true" aria-controls="source" aria-label="Show the source video" title="Source video: shown beside the scene, or folded away" hidden>
             <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="12" height="12" rx="2"/><path d="M15 10.5l6-3.5v10l-6-3.5"/></svg>
@@ -111,6 +113,14 @@
             <svg class="ico-exit" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
           </button>
         </div>
+      </div>
+      <!-- the Trim tab's second pane: the trimmed version, seen from where the scene beside it is seen from -->
+      <div class="stage stage-after" id="stage-after" aria-label="The trimmed version" hidden>
+        <div class="stage-msg" id="after-empty">
+          <svg viewBox="0 0 24 24" width="40" height="40" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></svg>
+          <p id="after-empty-text">The trimmed version appears here, beside the original.</p>
+        </div>
+        <div class="pane-tag" id="after-tag">after</div>
       </div>
       </div>
 
@@ -125,6 +135,7 @@
           <button class="tog" type="button" id="btn-reset-view">Reset view</button>
           <button class="tog" type="button" id="tog-row" aria-pressed="true" title="The merged files beside one another, each at the same size. Off: every file where its own coordinates put it, for the pieces of one scene. Edits belong to the arrangement they were made in: Reset them to change it." hidden>Side by side</button>
           <button class="tog" type="button" id="tog-edit" aria-pressed="false" aria-controls="editor">Edit</button>
+          <button class="tog" type="button" id="tog-trim" aria-pressed="false" aria-controls="trimmer" title="Make it small enough for a browser or a phone: far fewer triangles or points, the same shape and colours. Shows the before and the after side by side">Trim</button>
           <label class="ed-opt view-opt" title="How large the points are drawn">points <input type="range" id="view-size" min="-10" max="10" value="0" aria-label="Point size"></label>
           <span class="spacer"></span>
           <a class="btn btn-small btn-primary" id="download" download="result.glb">Download</a>
@@ -247,37 +258,6 @@
               <button class="tog" type="button" id="ed-mesh-off" disabled title="Show the points again">Back to points</button>
             </div>
           </div>
-          <div class="ed-row">
-            <span class="ed-label">Trim</span>
-            <div class="ed-tools">
-              <button class="tog" type="button" id="ed-trim" title="Make the mesh small enough for a browser or a phone: far fewer faces, the same shape and colours">Trim mesh</button>
-              <label class="ed-opt">to
-                <select id="ed-trim-size" aria-label="How many triangles the trimmed mesh may have">
-                  <option value="5000">5,000</option>
-                  <option value="10000">10,000</option>
-                  <option value="20000" selected>20,000</option>
-                  <option value="50000">50,000</option>
-                  <option value="100000">100,000</option>
-                  <option value="200000">200,000</option>
-                </select>
-                triangles
-              </label>
-              <label class="ed-opt">colours
-                <select id="ed-trim-colours" aria-label="Where the trimmed mesh keeps its colours" title="On the vertices: the smallest file, and the colours as coarse as the mesh. In a picture: every face gets a patch of a texture painted from the mesh as it arrived, so the detail of the colours stays">
-                  <option value="vertex">on the vertices</option>
-                  <option value="1024">in a picture, 1024</option>
-                  <option value="2048">in a picture, 2048</option>
-                </select>
-              </label>
-              <label class="ed-opt" title="Draw the faces of the trimmed mesh as lines over it"><input type="checkbox" id="ed-trim-edges"> show its faces</label>
-              <span class="ed-break"></span>
-              <button class="tog" type="button" data-trim="glb" disabled title="The trimmed mesh with its colours, for browsers, phones and game engines">Save .glb</button>
-              <button class="tog" type="button" data-trim="obj" disabled title="The shape and the colours on its vertices as plain text, for programs that do not read .glb">Save .obj</button>
-              <label class="ed-opt" title="The .glb with positions in 16 bits and normals in 8 (KHR_mesh_quantization): about a third smaller. three.js, Babylon.js, model-viewer and Blender read it; some older programs do not"><input type="checkbox" id="ed-trim-tight"> fewer bits</label>
-              <span class="ed-opt ed-about" id="ed-trim-about" aria-live="polite" title="About how large the .glb will be with what is chosen here, worked out from the number of faces. The colours in a picture are a JPEG, whose size depends on what is in it"></span>
-              <button class="tog" type="button" id="ed-trim-off" disabled title="Show what was there before trimming">Back</button>
-            </div>
-          </div>
           <p class="ed-hint" id="ed-hint">Region, Clean up and Surface work on the selection, or on everything when nothing is selected.</p>
           <p class="status" id="ed-status" role="status" aria-live="polite"></p>
           <div class="ed-foot">
@@ -291,6 +271,65 @@
             </span>
             <span class="spacer"></span>
             <button class="btn btn-small btn-primary" type="button" id="ed-save">Save as new .glb</button>
+          </div>
+        </div>
+        <div class="editor trimmer" id="trimmer" aria-label="Trim" hidden>
+          <p class="tr-source" id="tr-source"></p>
+          <div class="ed-row">
+            <span class="ed-label" id="tr-count-label">Triangles</span>
+            <div class="ed-tools">
+              <input type="range" class="tr-slide" id="tr-count" min="0" max="1000" value="500" aria-labelledby="tr-count-label" title="How many the trimmed version may have">
+              <input type="number" class="tr-num" id="tr-count-n" min="1" step="1" inputmode="numeric" aria-labelledby="tr-count-label" title="The exact number, to type">
+              <span class="ed-opt" id="tr-count-of"></span>
+            </div>
+          </div>
+          <div class="ed-row" id="tr-colour-row">
+            <span class="ed-label">Colours</span>
+            <div class="ed-tools">
+              <select id="tr-colours" aria-label="Where the trimmed mesh keeps its colours" title="On the vertices: the smallest file, and the colours as coarse as the mesh. In a picture: every face gets a patch of a texture painted from the mesh as it arrived, so the detail of the colours stays">
+                <option value="vertex">on the vertices</option>
+                <option value="1024">in a picture, 1024</option>
+                <option value="2048">in a picture, 2048</option>
+              </select>
+              <label class="ed-opt" title="The .glb with positions in 16 bits and normals in 8 (KHR_mesh_quantization): about a third smaller. three.js, Babylon.js, model-viewer and Blender read it; some older programs do not"><input type="checkbox" id="tr-tight"> fewer bits</label>
+            </div>
+          </div>
+          <div class="ed-row">
+            <label class="ed-label" for="tr-budget">Budget</label>
+            <div class="ed-tools">
+              <input type="number" class="tr-num" id="tr-budget" min="1" step="any" inputmode="decimal" placeholder="none" title="The largest the download may be">
+              <select id="tr-budget-unit" aria-label="Unit of the budget"><option value="1024">KB</option><option value="1048576" selected>MB</option></select>
+              <button class="tog" type="button" id="tr-fit" title="Choose the numbers that come to no more than the budget: as many triangles or points as it has room for">Fit to budget</button>
+              <span class="ed-opt tr-budget-msg" id="tr-budget-msg" aria-live="polite"></span>
+            </div>
+          </div>
+          <div class="tr-estimate" id="tr-estimate">
+            <div class="tr-est-head">
+              <span class="tr-est-label">Estimated download</span>
+              <b class="tr-est-size" id="tr-est-size">–</b>
+              <span class="tr-est-vs" id="tr-est-vs"></span>
+            </div>
+            <div class="tr-split" aria-hidden="true"><i class="tr-shape" id="tr-bar-shape"></i><i class="tr-pic" id="tr-bar-pic"></i></div>
+            <div class="tr-legend"><span><i class="tr-shape"></i>Shape <b id="tr-est-shape"></b></span><span id="tr-legend-pic"><i class="tr-pic"></i>Picture <b id="tr-est-pic"></b></span><span>Original <b id="tr-est-orig"></b></span></div>
+            <div class="tr-meter" id="tr-meter" hidden><i id="tr-meter-fill"></i></div>
+            <p class="tr-note" id="tr-est-note"></p>
+          </div>
+          <div class="ed-foot tr-foot">
+            <button class="btn btn-small btn-primary" type="button" id="tr-go">Trim</button>
+            <button class="tog" type="button" id="tr-stop" hidden>Stop</button>
+            <span class="status" id="tr-status" role="status" aria-live="polite"></span>
+          </div>
+          <div class="tr-result" id="tr-result" hidden>
+            <p class="tr-headline" id="tr-headline"></p>
+            <table class="tr-table" id="tr-table"></table>
+            <p class="tr-note" id="tr-notes"></p>
+            <div class="ed-tools">
+              <button class="btn btn-small btn-primary" type="button" data-trim="glb" title="The trimmed version with its colours, for browsers, phones and game engines">Save .glb</button>
+              <button class="tog" type="button" data-trim="obj" title="The shape and the colours on its vertices as plain text, for programs that do not read .glb">Save .obj</button>
+              <label class="ed-opt" id="tr-edges-opt" title="Draw the faces of the trimmed mesh as lines over it"><input type="checkbox" id="tr-edges"> show its faces</label>
+              <span class="spacer"></span>
+              <button class="tog" type="button" id="tr-discard" title="Throw the trimmed version away">Discard</button>
+            </div>
           </div>
         </div>
         <dl class="meta" id="meta"></dl>
@@ -406,6 +445,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="chase.js?v=6"></script>
-<script src="script.js?v=16"></script>
+<script src="script.js?v=17"></script>
 </body>
 </html>

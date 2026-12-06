@@ -513,12 +513,27 @@ export class Viewer {
     this.dirty = true;
     this.flight = null;
     this.onFlight = () => {};
+    this.onRender = null; // called after every picture drawn: the Trim tab's second pane follows from it
+    this.follows = null; // another viewer whose view this one copies: while that one flies, this one is led
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    // The browser can take the graphics context away at any time (the graphics
+    // process restarting, the driver resetting, the machine waking up). Mostly
+    // it hands back an empty one, which three.js fills again; when it does not,
+    // a new canvas is made to take the place of the dead one: see makeRenderer().
+    this.lost = false;
+    this.rescue = 0; // the timer of the next try at a new canvas
+    this.rescueTries = 0;
+    this.onContext = null; // called with 'lost' when the context went, 'gone' when a new one could not be had either, '' when the picture is back
+    this.onCanvas = new Set(); // called with the new canvas when the old one was replaced: the editor listens on it
+    const renderer = this.makeRenderer();
     this.renderer = renderer;
     container.prepend(renderer.domElement);
+    // and a page that was out of sight may have had its picture dropped without a word
+    this.onShown = () => {
+      if (!document.hidden) this.dirty = true;
+    };
+    document.addEventListener('visibilitychange', this.onShown);
+    window.addEventListener('pageshow', this.onShown);
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(50, 1, 0.01, 100);
@@ -554,15 +569,85 @@ export class Viewer {
     const tick = (now) => {
       this.frame = requestAnimationFrame(tick);
       if (this.flight) this.fly(now);
-      else this.controls.update();
-      if (this.dirty) {
+      else if (!(this.follows && this.follows.flight)) this.controls.update();
+      if (this.dirty && !this.lost) {
         this.dirty = false;
         this.syncUniforms();
-        renderer.render(this.scene, this.camera);
+        this.renderer.render(this.scene, this.camera);
         this.drawInset();
+        if (this.onRender) this.onRender();
       }
     };
     this.frame = requestAnimationFrame(tick);
+  }
+
+  // A renderer on a canvas of its own, watched for the loss of its context.
+  // Throws when the browser has no context to give.
+  makeRenderer() {
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    if (renderer.getContext().isContextLost()) {
+      renderer.dispose();
+      throw new Error('no graphics context');
+    }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    const canvas = renderer.domElement;
+    canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault(); // or it would never come back
+      if (renderer !== this.renderer) return;
+      this.lost = true;
+      this.rescueTries = 0;
+      this.awaitContext();
+      if (this.onContext) this.onContext('lost');
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      if (renderer === this.renderer) this.contextBack();
+    });
+    return renderer;
+  }
+
+  // There is something to draw on again, and it is empty: a scene standing
+  // still would stay blank, so a picture is drawn.
+  contextBack() {
+    clearTimeout(this.rescue);
+    this.lost = false;
+    this.rescueTries = 0;
+    this.renewEnvironment();
+    this.dirty = true;
+    if (this.onContext) this.onContext('');
+  }
+
+  // The browser gets a few seconds to give the context back by itself
+  // (it mostly does within one), then a new canvas is tried, and tried again.
+  awaitContext() {
+    clearTimeout(this.rescue);
+    this.rescue = setTimeout(() => this.replaceRenderer(), this.rescueTries ? 10000 : 4000);
+  }
+
+  // The context did not come back: a new renderer on a new canvas, where the
+  // old one stood. Everything the scene holds is still in memory and goes to
+  // the graphics card again with the first picture.
+  replaceRenderer() {
+    if (!this.lost) return;
+    let renderer;
+    try {
+      renderer = this.makeRenderer();
+    } catch (e) {
+      // after too many losses the browser refuses for a while, or for good
+      this.rescueTries++;
+      if (this.onContext) this.onContext('gone');
+      this.awaitContext();
+      return;
+    }
+    const old = this.renderer;
+    this.renderer = renderer;
+    renderer.domElement.style.cursor = old.domElement.style.cursor;
+    old.domElement.replaceWith(renderer.domElement);
+    this.controls.connect(renderer.domElement); // lets go of the old canvas first
+    old.dispose();
+    this.resize();
+    this.contextBack();
+    for (const fn of this.onCanvas) fn(renderer.domElement); // after it: they may read the scene off the new one
   }
 
   resize() {
@@ -769,6 +854,24 @@ export class Viewer {
   }
 
   // ───────────── the scene as a mesh
+
+  // The picture all around was drawn on the graphics card and went with its
+  // context: drawn again, and given to whatever reflected the old one.
+  renewEnvironment() {
+    const old = this.env;
+    if (!old) return;
+    this.env = null;
+    const env = this.environment();
+    if (this.scene.environment === old) this.scene.environment = env;
+    this.scene.traverse((child) => {
+      for (const material of [].concat(child.material || [])) {
+        if (material.envMap !== old) continue;
+        material.envMap = env;
+        material.needsUpdate = true;
+      }
+    });
+    old.dispose();
+  }
 
   environment() {
     if (this.env) return this.env;
@@ -1270,6 +1373,44 @@ export class Viewer {
 
   // ───────────── the view
 
+  // An empty scene standing exactly where another viewer's stands, seen from
+  // the same place: what is put into it (showTrimmed(), newCloud()), in the
+  // same coordinates, lies on the same pixels. For the before and after of the Trim tab.
+  adopt(other) {
+    this.clear();
+    if (!other.model) return false;
+    const pivot = new THREE.Group();
+    pivot.scale.copy(other.model.scale);
+    pivot.position.copy(other.model.position);
+    this.radius = other.radius;
+    this.model = pivot;
+    this.scene.add(pivot);
+    pivot.updateMatrixWorld(true);
+    this.copyView(other);
+    return true;
+  }
+
+  // Looks from where the other viewer looks from. Returns whether anything changed.
+  copyView(other) {
+    const a = this.camera, b = other.camera, t = this.controls.target, u = other.controls.target;
+    const lens = a.fov !== b.fov || a.near !== b.near || a.far !== b.far;
+    if (!lens && a.position.distanceToSquared(b.position) < 1e-18 && t.distanceToSquared(u) < 1e-18 && Math.abs(a.quaternion.dot(b.quaternion)) > 1 - 1e-12) return false;
+    a.position.copy(b.position);
+    a.quaternion.copy(b.quaternion);
+    a.up.copy(b.up);
+    if (lens) {
+      a.fov = b.fov;
+      a.near = b.near;
+      a.far = b.far;
+      a.updateProjectionMatrix();
+    }
+    t.copy(u);
+    this.controls.minDistance = other.controls.minDistance;
+    this.controls.maxDistance = other.controls.maxDistance;
+    this.dirty = true;
+    return true;
+  }
+
   // Looks at the scene from behind and above where the first frame was taken,
   // so the scene and the way through it are both in sight.
   resetView() {
@@ -1314,7 +1455,12 @@ export class Viewer {
 
   dispose() {
     cancelAnimationFrame(this.frame);
+    clearTimeout(this.rescue);
+    this.lost = false;
+    this.onCanvas.clear();
     this.resizer.disconnect();
+    document.removeEventListener('visibilitychange', this.onShown);
+    window.removeEventListener('pageshow', this.onShown);
     this.clear();
     this.controls.dispose();
     this.material.dispose();

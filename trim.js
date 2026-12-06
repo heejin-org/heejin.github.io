@@ -722,7 +722,13 @@ export async function trimMesh(input, options, tools = {}) {
 // About how many bytes the .glb of a trim will have, before any of it is made:
 // what trimmedGlb() writes for the vertices and faces such a trim comes to.
 // before: the triangles of the mesh as it is; color, mr: whether it carries them.
-export function estimateGlb({ before, triangles, colours = 'vertex', textureSize = 1024, tight = false, color = true, mr = false }) {
+export function estimateGlb(options) {
+  const { shape, picture } = estimateParts(options);
+  return shape + picture;
+}
+
+// The same in its two parts: { shape: the vertices and faces, picture: the texture }, in bytes.
+export function estimateParts({ before, triangles, colours = 'vertex', textureSize = 1024, tight = false, color = true, mr = false }) {
   const faces = Math.min(before, Math.max(200, triangles));
   let vertices = faces / 2; // a closed surface has half as many vertices as triangles
   const picture = colours === 'texture' && color;
@@ -733,7 +739,7 @@ export function estimateGlb({ before, triangles, colours = 'vertex', textureSize
   if (mr) each += 4;
   // a JPEG of flat patches of colour: about this much a pixel, by the pictures the trimmer has made
   const image = picture ? textureSize * textureSize * 0.135 : 0;
-  return Math.round(vertices * each + faces * 3 * (vertices <= 65535 ? 2 : 4) + image + 2000);
+  return { shape: Math.round(vertices * each + faces * 3 * (vertices <= 65535 ? 2 : 4) + 2000), picture: Math.round(image) };
 }
 
 // ───────────────────────────── the trimmed mesh as a file

@@ -820,6 +820,13 @@ async function getViewer() {
   viewer.setClay(pressed('tog-clay'));
   viewer.setWireframe(pressed('tog-wire'));
   viewer.setPointSize(pointSize());
+  // the graphics card dropped the picture: said while it is gone, redrawn by the viewer when it is back
+  viewer.onContext = (state) => {
+    $('stage-lost').hidden = !state;
+    if (state) $('stage-lost').textContent = state === 'gone'
+      ? '3D view lost · the browser gives no graphics for now, still trying. Downloads work; reloading the page starts the view afresh'
+      : '3D view interrupted · waiting for the graphics card';
+  };
   // the flight ends by itself, or when the scene is taken hold of
   viewer.onFlight = (on) => {
     $('tog-fly').setAttribute('aria-pressed', String(on));
@@ -832,6 +839,8 @@ async function getViewer() {
 
 function clearViewer() {
   if (viewer) viewer.clear();
+  if (trimmer) trimmer.drop();
+  $('stage-after').hidden = $('before-tag').hidden = true;
   $('out').hidden = true;
   $('stage-empty').hidden = !!running;
 }
@@ -943,6 +952,7 @@ async function openShown(job) {
   showRouteState(counted.cameras);
   if (editing) await getEditor();
   syncViewbar();
+  if (trimming) await syncTrim();
 }
 
 function toggle(id, apply) {
@@ -954,7 +964,10 @@ function toggle(id, apply) {
 }
 toggle('tog-rotate', (v, on) => v.setAutoRotate(on));
 toggle('tog-route', (v, on) => v.setRoute(on));
-toggle('tog-clay', (v, on) => v.setClay(on));
+toggle('tog-clay', (v, on) => {
+  v.setClay(on);
+  if (trimmer && trimmer.after) trimmer.after.setClay(on);
+});
 toggle('tog-wire', (v, on) => v.setWireframe(on));
 $('tog-fly').addEventListener('click', () => {
   if (!viewer) return;
@@ -1124,7 +1137,10 @@ $('tog-row').addEventListener('click', async () => {
     arranging = false;
   }
 });
-$('view-size').addEventListener('input', () => viewer && viewer.setPointSize(pointSize()));
+$('view-size').addEventListener('input', () => {
+  if (viewer) viewer.setPointSize(pointSize());
+  if (trimmer && trimmer.after) trimmer.after.setPointSize(pointSize());
+});
 $('btn-reset-view').addEventListener('click', () => viewer && viewer.resetView());
 
 $('btn-retry').addEventListener('click', async () => {
@@ -1179,10 +1195,6 @@ function showEditState(state) {
   $$('#editor [data-mesh]').forEach((b) => (b.disabled = !state.mesh));
   $('ed-mesh-off').disabled = !state.mesh;
   $('ed-mesh').setAttribute('aria-pressed', String(!!state.mesh));
-  $$('#editor [data-trim]').forEach((b) => (b.disabled = !state.trimmed));
-  $('ed-trim-off').disabled = !state.trimmed;
-  $('ed-trim').setAttribute('aria-pressed', String(!!state.trimmed));
-  showTrimEstimate();
 
   $('ed-undo').disabled = !state.canUndo;
   $('ed-redo').disabled = !state.canRedo;
@@ -1286,8 +1298,11 @@ function showRoute() {
   if (viewer) viewer.setRoute(true);
 }
 
-$('tog-edit').addEventListener('click', async () => {
-  editing = $('tog-edit').getAttribute('aria-pressed') !== 'true';
+// Edit and Trim are two panels under the viewer, and one of them is open at most.
+async function setEditing(on) {
+  if (editing === on) return;
+  if (on && trimming) await setTrimming(false);
+  editing = on;
   $('tog-edit').setAttribute('aria-pressed', String(editing));
   $('editor').hidden = !editing;
   if (!editing) {
@@ -1308,7 +1323,8 @@ $('tog-edit').addEventListener('click', async () => {
   setEditStatus('Preparing…', 'spin');
   await edit('', () => '');
   $('editor').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-});
+}
+$('tog-edit').addEventListener('click', () => setEditing(!editing));
 
 $$('#editor [data-tool]').forEach((b) =>
   b.addEventListener('click', async () => {
@@ -1413,55 +1429,6 @@ $$('#editor [data-mesh]').forEach((b) =>
   )
 );
 
-// ─── Trim: the mesh made small enough for a browser or a phone
-$('ed-trim').addEventListener('click', () =>
-  edit('Starting the trimmer…', async (ed) => {
-    setTool('orbit');
-    const said = await ed.trim(trimOptions(), (text) => setEditStatus(text, 'spin'));
-    if (!ed.trimmed || said === undefined) return said;
-    const job = shownJob(), blob = ed.trimBlob('glb', $('ed-trim-tight').checked);
-    return `${said} Saved as a .glb it is ${fmtBytes(blob.size)}${job && job.result.format === 'glb' && !ed.mesh ? `, where it arrived as ${fmtBytes(job.result.blob.size)}` : ''}.`;
-  })
-);
-// what the trim would come to, as the options are chosen
-function trimOptions() {
-  const colours = $('ed-trim-colours').value;
-  return { triangles: Number($('ed-trim-size').value), colours: colours === 'vertex' ? 'vertex' : 'texture', textureSize: Number(colours) || 1024 };
-}
-function showTrimEstimate() {
-  const about = $('ed-trim-about');
-  const bytes = editor && editor.active ? editor.trimEstimate({ ...trimOptions(), tight: $('ed-trim-tight').checked }) : 0;
-  const job = shownJob();
-  about.textContent = bytes ? `about ${fmtBytes(bytes)}${job && job.result && job.result.format === 'glb' && !editor.mesh ? `, from ${fmtBytes(job.result.blob.size)}` : ''}` : '';
-}
-['ed-trim-size', 'ed-trim-colours', 'ed-trim-tight'].forEach((id) => $(id).addEventListener('change', showTrimEstimate));
-
-$('ed-trim-off').addEventListener('click', () =>
-  edit('', (ed) => {
-    const built = ed.mesh;
-    ed.dropMesh();
-    if (built) {
-      // the mesh the points were converted to was what got trimmed: that again
-      ed.mesh = built;
-      ed.viewer.showMesh(built);
-      ed.report();
-    }
-    return 'As it was before trimming.';
-  })
-);
-$('ed-trim-edges').addEventListener('change', (e) => viewer && viewer.setEdges(e.target.checked));
-$$('#editor [data-trim]').forEach((b) =>
-  b.addEventListener('click', () =>
-    edit('Writing the file…', (ed) => {
-      const blob = ed.trimBlob(b.dataset.trim, $('ed-trim-tight').checked);
-      if (!blob) return 'Trim the mesh first.';
-      const job = shownJob();
-      const name = saveBlob(blob, `${job ? job.stem : 'result'}-trimmed.${b.dataset.trim}`);
-      return `Saved ${name}, ${fmtBytes(blob.size)}.`;
-    })
-  )
-);
-
 $('ed-undo').addEventListener('click', () => edit('', (ed) => (ed.undo(), 'Undone.')));
 $('ed-redo').addEventListener('click', () => edit('', (ed) => (ed.redo(), 'Redone.')));
 
@@ -1550,6 +1517,345 @@ document.addEventListener('keydown', (e) => {
   e.preventDefault();
   $(key === 'y' || e.shiftKey ? 'ed-redo' : 'ed-undo').click();
 });
+
+// ───────────────────────────── Trim: what is in the viewer as a far smaller file
+//
+// A tab of its own beside Edit. The viewer keeps showing the scene as it is,
+// the "before"; a second pane beside it shows the trimmed version, the
+// "after", from the same place. A mesh is trimmed to a number of triangles, a
+// point cloud to a number of points; the number is set with the slider, typed,
+// or worked out from a budget: the size the download may have. What the file
+// will come to is said before it is made, and how much smaller that is than the original.
+
+let trimmer = null; // trimmer.js, loaded the first time Trim is opened
+let trimming = false; // the Trim panel is open
+let trimBusy = false;
+let trimStopped = false; // Stop was pressed
+let trimCount = 0; // how many triangles or points the trimmed version may have
+let trimOriginal = 0; // the bytes of what is trimmed, as the file it is now
+let trimFolded = false; // the source video was folded away to make room for the second pane
+
+function setTrimStatus(text, cls = '') {
+  const el = $('tr-status');
+  el.className = 'status ' + cls;
+  el.textContent = text;
+}
+
+// a share (0 to 1) as a percentage: a figure after the point where the whole ones would say too little
+function fmtShare(x) {
+  const p = Math.min(99.9, Math.max(0, x * 100));
+  return (p >= 99 || p < 10 ? p.toFixed(1) : String(Math.round(p))) + '%';
+}
+
+const trimUnit = () => (trimmer && trimmer.source && trimmer.source.kind === 'points' ? 'points' : 'triangles');
+
+function trimOptions() {
+  const colours = $('tr-colours').value;
+  return { count: trimCount, colours: colours === 'vertex' ? 'vertex' : 'texture', textureSize: Number(colours) || 1024, tight: $('tr-tight').checked };
+}
+
+// The slider runs from the fewest a trim can have to all there are, and
+// evenly in the number of figures: a mesh of millions is trimmed to
+// thousands, and the thousands need as much of the slider as the millions.
+function trimRange() {
+  const source = trimmer.source, hi = source.count;
+  return { lo: Math.min(hi, source.kind === 'points' ? 1000 : 200), hi };
+}
+function countAt(v) {
+  const { lo, hi } = trimRange();
+  if (v >= 1000 || hi <= lo) return hi;
+  if (v <= 0) return lo;
+  const x = lo * Math.pow(hi / lo, v / 1000);
+  const k = Math.pow(10, Math.max(0, Math.floor(Math.log10(x)) - 1)); // two figures
+  return Math.min(hi, Math.max(lo, Math.round(x / k) * k));
+}
+function slideAt(count) {
+  const { lo, hi } = trimRange();
+  return hi <= lo ? 1000 : Math.round((1000 * Math.log(count / lo)) / Math.log(hi / lo));
+}
+// from: the control the number was set with, which is left as it stands
+function setTrimCount(count, from = '') {
+  const { lo, hi } = trimRange();
+  trimCount = Math.min(hi, Math.max(lo, Math.round(count) || lo));
+  if (from !== 'slider') $('tr-count').value = slideAt(trimCount);
+  if (from !== 'number') $('tr-count-n').value = trimCount;
+  showTrimEstimate();
+}
+
+const trimBudget = () => {
+  const typed = parseFloat($('tr-budget').value);
+  return typed > 0 ? typed * Number($('tr-budget-unit').value) : 0;
+};
+
+// The bytes of what is being trimmed, as a file: the one that arrived, unless
+// what is in the viewer was made of it here - then that, saved as it is now.
+function trimOriginalBytes(source, ed, job) {
+  if (source.from === 'built') return ed.meshBlob('glb').size;
+  if (source.kind === 'points' && ed && ed.edited) return ed.exportBlob().size;
+  if (job && job.edited) return job.edited.size;
+  return job ? job.result.blob.size : 0;
+}
+
+// Looks at what the viewer holds now, and sets the panel and the two panes up for it.
+async function syncTrim() {
+  if (!trimming) return;
+  const none = (text) => {
+    $('stage-after').hidden = $('before-tag').hidden = true;
+    $('trimmer').classList.add('none');
+    $('tr-result').hidden = true;
+    $('tr-source').textContent = text;
+  };
+  if (viewerFailed) return none('Trim needs the 3D preview, which could not start in this browser.');
+  if (!viewer || !viewer.model) return none('There is nothing in the viewer to trim.');
+  if (!trimmer) {
+    const { Trimmer } = await import('./trimmer.js');
+    if (!trimmer) {
+      trimmer = new Trimmer(viewer, $('stage-after'));
+      trimmer.spin = () => pressed('tog-rotate');
+      trimmer.setEdges($('tr-edges').checked);
+    }
+  }
+  if (!trimming || !viewer.model) return;
+  const ed = editor && editor.active ? editor : null;
+  const was = trimmer.source;
+  const source = trimmer.read(ed);
+  syncViewbar();
+  if (!source) return none('There is nothing in the viewer to trim.');
+  if (!was || was.key !== source.key || was.stamp !== source.stamp) {
+    trimOriginal = trimOriginalBytes(source, ed, shownJob());
+    // to begin with: a size a browser or a phone holds with ease, and never more than half of it
+    const usual = source.kind === 'points' ? 250000 : 20000, half = Math.ceil(source.count / 2);
+    trimCount = Math.min(usual, half);
+    setTrimStatus('');
+  }
+  $('stage-after').hidden = $('before-tag').hidden = false;
+  if (trimmer.result) trimmer.show(); // where the scene stands now
+  showTrim();
+}
+
+// everything the panel says about what there is to trim
+function showTrim() {
+  const source = trimmer && trimmer.source, panel = $('trimmer');
+  panel.classList.toggle('none', !source);
+  if (!source) return;
+  const mesh = source.kind === 'mesh', unit = trimUnit(), n = source.count.toLocaleString(), size = fmtBytes(trimOriginal);
+  const job = shownJob();
+  $('tr-source').textContent =
+    source.from === 'built' ? `The mesh made of the points in Edit: ${n} triangles on ${source.vertices.toLocaleString()} vertices, ${size} as a .glb. Trim keeps its shape and colours on far fewer triangles.`
+      : source.from === 'solid' ? `The mesh as it arrived: ${n} triangles on ${source.vertices.toLocaleString()} vertices, ${size}${job ? ` as a .${job.result.format}` : ''}. Trim keeps its shape and colours on far fewer triangles.`
+        : source.from === 'sampled' ? `The points this mesh was edited as: ${n} points, ${size} as a .glb. Points have no surface, so they are thinned: the ones that stay are spread evenly. For a mesh of triangles, convert the points to one in Edit (3D asset) first.`
+          : `A point cloud of ${n} points, ${size}. Points have no surface, so they are thinned: the ones that stay are spread evenly over the scene. For a mesh of triangles, convert the points to one in Edit (3D asset) first.`;
+  $('tr-count-label').textContent = mesh ? 'Triangles' : 'Points';
+  $('tr-colour-row').hidden = !mesh;
+  $('tr-legend-pic').hidden = !mesh;
+  const { lo, hi } = trimRange();
+  $('tr-count').disabled = $('tr-count-n').disabled = hi <= lo;
+  $('tr-count-n').min = lo;
+  $('tr-count-n').max = hi;
+  $('before-tag').textContent = `before · ${fmtCount(source.count)} ${unit} · ${size}`;
+  $('tr-est-orig').textContent = size;
+  setTrimCount(trimCount);
+  showTrimResult();
+}
+
+// what the trim would come to, as the numbers are chosen
+function showTrimEstimate() {
+  const source = trimmer && trimmer.source;
+  if (!source) return;
+  const options = trimOptions(), e = trimmer.estimate(options), unit = trimUnit();
+  $('tr-count-of').textContent = `of ${source.count.toLocaleString()} ${unit} · ${fmtShare(e.count / source.count)}`;
+  $('tr-est-size').textContent = 'about ' + fmtBytes(e.total);
+  const vs = $('tr-est-vs');
+  vs.textContent = '';
+  if (trimOriginal && e.total < trimOriginal) {
+    const b = document.createElement('b');
+    b.textContent = fmtShare(1 - e.total / trimOriginal) + ' smaller';
+    vs.append(b, ' than the original');
+  } else if (trimOriginal) vs.textContent = 'no smaller than the original';
+  $('tr-bar-shape').style.width = (100 * e.shape) / e.total + '%';
+  $('tr-bar-pic').style.width = (100 * e.picture) / e.total + '%';
+  $('tr-est-shape').textContent = fmtBytes(e.shape);
+  $('tr-est-pic').textContent = e.picture ? fmtBytes(e.picture) : 'none';
+
+  const budget = trimBudget(), msg = $('tr-budget-msg'), meter = $('tr-meter');
+  meter.hidden = !budget;
+  if (budget) {
+    const over = e.total > budget;
+    meter.classList.toggle('over', over);
+    $('tr-meter-fill').style.width = Math.min(100, (100 * e.total) / budget) + '%';
+    msg.className = 'ed-opt tr-budget-msg ' + (over ? 'over' : 'under');
+    msg.textContent = over ? `over by about ${fmtBytes(e.total - budget)}` : `${Math.round((100 * e.total) / budget)}% of the budget`;
+  } else {
+    msg.className = 'ed-opt tr-budget-msg';
+    msg.textContent = '';
+  }
+  const same = e.count >= source.count;
+  $('tr-est-note').textContent =
+    (same ? `That is all the ${unit} it has: there is nothing to trim. ` : '') +
+    (e.learned ? 'Set right by how the last trim of this came out. ' : '') +
+    (e.picture > 2 * e.shape ? 'Most of it is the picture: a smaller one, or colours on the vertices, saves the most. '
+      : e.picture && e.shape > 2 * e.picture ? 'Most of it is the shape: a picture gives every triangle vertices of its own, so fewer triangles save the most. '
+        : '') +
+    (e.picture ? 'An estimate: the picture is a JPEG, whose size depends on what is in it.' : source.kind === 'points' ? '' : 'An estimate, worked out from the number of triangles.');
+  $('tr-go').textContent = `Trim to ${e.count.toLocaleString()} ${unit}`;
+  $('tr-go').disabled = trimBusy || same;
+}
+
+// what the trim came to: the numbers of the before and the after
+function showTrimResult() {
+  const source = trimmer && trimmer.source, r = trimmer && trimmer.result;
+  $('tr-result').hidden = !r;
+  $('stage-after').classList.toggle('filled', !!r);
+  if (!r) {
+    $('after-tag').textContent = 'after';
+    $('after-empty-text').textContent = trimBusy ? 'Trimming…' : 'The trimmed version appears here, beside the original. Turn either one: the other turns with it.';
+    return;
+  }
+  const mesh = r.kind === 'mesh', unit = mesh ? 'triangles' : 'points';
+  const bytes = trimmer.size(mesh && $('tr-tight').checked);
+  $('after-tag').textContent = `after · ${r.count < 10000 ? r.count.toLocaleString() : fmtCount(r.count)} ${unit} · ${fmtBytes(bytes)}`;
+
+  const head = $('tr-headline');
+  head.textContent = '';
+  const big = (text, worse) => {
+    const b = document.createElement('b');
+    b.textContent = text;
+    if (worse) b.className = 'worse';
+    return b;
+  };
+  if (trimOriginal && bytes < trimOriginal) head.append(big(fmtShare(1 - bytes / trimOriginal)), ' smaller file, ');
+  else if (trimOriginal) head.append(big('No smaller', true), ' than the original, ');
+  const times = r.before / Math.max(1, r.count);
+  head.append(big((times >= 10 ? Math.round(times).toLocaleString() : times.toFixed(1)) + '×'), ` fewer ${unit}. Took ${fmtSeconds(r.seconds)}.${bytes === r.bytes ? ` Estimated about ${fmtBytes(r.guess)}, came out ${fmtBytes(r.bytes)}.` : ''}`);
+
+  const rows = [['File', fmtBytes(trimOriginal), fmtBytes(bytes)], [mesh ? 'Triangles' : 'Points', r.before.toLocaleString(), r.count.toLocaleString()]];
+  if (mesh) {
+    rows.push(['Vertices', source.vertices.toLocaleString(), r.vertices.toLocaleString()]);
+    rows.push(['Colours', '', r.mesh.texture ? `a picture of ${r.mesh.texture.size} × ${r.mesh.texture.size}, ${fmtBytes(r.picture.length)}` : r.mesh.color ? 'on the vertices' : 'none']);
+  }
+  const table = $('tr-table');
+  table.textContent = '';
+  const line = (cells, tag) => {
+    const tr = document.createElement('tr');
+    cells.forEach((text, i) => {
+      const cell = document.createElement(i ? tag : 'th');
+      if (i) cell.className = 'num';
+      cell.textContent = text;
+      tr.append(cell);
+    });
+    return tr;
+  };
+  const thead = document.createElement('thead'), tbody = document.createElement('tbody');
+  thead.append(line(['', 'Before', 'After'], 'th'));
+  tbody.append(...rows.map((row) => line(row, 'td')));
+  table.append(thead, tbody);
+  $('tr-notes').textContent = r.notes.join(' ');
+  document.querySelector('#trimmer [data-trim="obj"]').hidden = !mesh;
+  $('tr-edges-opt').hidden = !mesh;
+}
+
+async function setTrimming(on) {
+  if (trimming === on) return;
+  if (on && editing) await setEditing(false);
+  trimming = on;
+  $('tog-trim').setAttribute('aria-pressed', String(on));
+  $('trimmer').hidden = !on;
+  if (!on) {
+    if (trimmer) trimmer.cancel();
+    $('stage-after').hidden = $('before-tag').hidden = true;
+    if (trimFolded) foldSource(true);
+    trimFolded = false;
+    return;
+  }
+  // three panes are one too many: the video makes room, and comes back with the tab closed
+  if (sourceOf && !$('source').hidden) {
+    trimFolded = true;
+    foldSource(false);
+  }
+  await syncTrim();
+  $('trimmer').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+$('tog-trim').addEventListener('click', () => setTrimming(!trimming));
+
+$('tr-count').addEventListener('input', (e) => trimmer && trimmer.source && setTrimCount(countAt(Number(e.target.value)), 'slider'));
+$('tr-count-n').addEventListener('input', (e) => trimmer && trimmer.source && e.target.value && setTrimCount(Number(e.target.value), 'number'));
+$('tr-count-n').addEventListener('change', (e) => trimmer && trimmer.source && (e.target.value = trimCount)); // as it was taken
+$('tr-colours').addEventListener('change', showTrimEstimate);
+$('tr-tight').addEventListener('change', () => {
+  showTrimEstimate();
+  showTrimResult(); // the file of what was made is another size too
+});
+['tr-budget', 'tr-budget-unit'].forEach((id) => $(id).addEventListener('input', showTrimEstimate));
+
+$('tr-fit').addEventListener('click', () => {
+  if (!trimmer || !trimmer.source) return;
+  const budget = trimBudget(), msg = $('tr-budget-msg');
+  if (!budget) {
+    msg.className = 'ed-opt tr-budget-msg over';
+    msg.textContent = 'type a size first';
+    $('tr-budget').focus();
+    return;
+  }
+  const was = trimOptions(), fit = trimmer.fit(budget, was);
+  if (!fit) {
+    msg.className = 'ed-opt tr-budget-msg over';
+    msg.textContent = `too small: the lightest trim of this is about ${fmtBytes(trimmer.estimate({ ...was, colours: 'vertex', tight: true, count: 0 }).total)}`;
+    return;
+  }
+  $('tr-colours').value = fit.colours === 'vertex' ? 'vertex' : String(fit.textureSize);
+  $('tr-tight').checked = fit.tight;
+  setTrimCount(fit.count);
+  const changed = [];
+  if (fit.colours !== was.colours || (fit.colours === 'texture' && fit.textureSize !== was.textureSize)) changed.push(fit.colours === 'vertex' ? 'the colours went onto the vertices' : `the picture went down to ${fit.textureSize}`);
+  if (fit.tight !== was.tight) changed.push('fewer bits');
+  msg.textContent = `fits with ${fit.count.toLocaleString()} ${trimUnit()}${changed.length ? ': to get there, ' + changed.join(' and ') : ''}`;
+  showTrimResult();
+});
+
+$('tr-go').addEventListener('click', async () => {
+  if (trimBusy || !trimmer || !trimmer.source) return;
+  trimBusy = true;
+  trimStopped = false;
+  $('trimmer').classList.add('busy');
+  $('tr-go').disabled = true;
+  $('tr-stop').hidden = false;
+  setTrimStatus('Starting the trimmer…', 'spin');
+  showTrimResult();
+  try {
+    await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0))); // let the line show
+    const said = await trimmer.run(trimOptions(), (text) => setTrimStatus(text, 'spin'));
+    if (said === undefined) setTrimStatus(trimStopped ? 'Stopped.' : '');
+    else setTrimStatus(said.text, said.ok ? 'ok' : '');
+  } catch (e) {
+    console.error(e);
+    setTrimStatus(e instanceof RangeError ? 'Not enough memory for that here.' : 'That did not work: ' + e.message, 'bad');
+  } finally {
+    trimBusy = false;
+    $('trimmer').classList.remove('busy');
+    $('tr-stop').hidden = true;
+    if (trimming) showTrim();
+  }
+});
+$('tr-stop').addEventListener('click', () => {
+  trimStopped = true;
+  if (trimmer) trimmer.cancel();
+});
+$('tr-edges').addEventListener('change', (e) => trimmer && trimmer.setEdges(e.target.checked));
+$('tr-discard').addEventListener('click', () => {
+  if (!trimmer || trimBusy) return;
+  trimmer.drop();
+  setTrimStatus('');
+  showTrim();
+});
+$$('#trimmer [data-trim]').forEach((b) =>
+  b.addEventListener('click', () => {
+    const blob = trimmer && trimmer.blob(b.dataset.trim, $('tr-tight').checked);
+    if (!blob) return;
+    const job = shownJob();
+    const name = saveBlob(blob, `${job ? job.stem : 'result'}-trimmed.${b.dataset.trim}`);
+    setTrimStatus(`Saved ${name}, ${fmtBytes(blob.size)}.`, 'ok');
+  })
+);
 
 // ───────────────────────────── expand, full screen
 
